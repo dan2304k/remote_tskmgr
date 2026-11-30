@@ -106,7 +106,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('lone card in the last row spans the full width', (
+  testWidgets('lone last-row card spans the full width with 5+ items', (
     tester,
   ) async {
     setScreen(tester, 780, 360);
@@ -121,9 +121,19 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     Rect card(String id) =>
         tester.getRect(find.byKey(ValueKey('host-card-$id')));
+    // 4 items fit a half-width card: no widening.
+    expect(card('c').width, card('a').width);
+    expect(card('c').top, greaterThan(card('a').bottom));
+
+    // A 5th item: the lone card takes the whole row.
+    final c = h.registry.hosts['c']!;
+    c.latest.metrics['net'] = const Metric(v: 0.5, unit: 'MB/s', label: 'NET');
+    c.metricLastSeen['net'] = c.lastSeen;
+    h.config.ensureSlot('net');
+    c.notifyChanged();
+    await tester.pump();
     expect(card('c').left, card('a').left);
     expect(card('c').right, card('b').right);
-    expect(card('c').top, greaterThan(card('a').bottom));
     expect(tester.takeException(), isNull);
 
     h.config.widenLastCard = false;

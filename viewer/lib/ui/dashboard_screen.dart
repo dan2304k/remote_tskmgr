@@ -14,8 +14,13 @@ import 'settings_screen.dart';
 import 'theme.dart';
 import 'widgets/host_card.dart';
 
+/// A lone last-row card spans the full width only when it shows at least this many
+/// items; fewer fit a half-width card without wrapping.
+const int kWideCardMinItems = 5;
+
 /// Column count for the host grid. Phones (shortest side < 600): 1 in portrait,
 /// 2 in landscape. Tablets: one column per ~420 dp, 2..3.
+
 int dashboardColumns(Size size, Orientation o) {
   if (size.shortestSide < 600) return o == Orientation.portrait ? 1 : 2;
   return (size.width / 420).floor().clamp(2, 3);
@@ -285,26 +290,44 @@ class _HostGridState extends State<_HostGrid> {
       itemCount: rows,
       separatorBuilder: (_, _) => SizedBox(height: gap),
       itemBuilder: (context, row) {
-        // A card alone in the last row takes the full width (see
-        // DisplayConfig.widenLastCard).
-        if (widenLast && cols > 1 && row * cols == ids.length - 1) {
-          return _cell(context, ids, ids.last, compact);
-        }
-        final cells = <Widget>[];
-        for (var c = 0; c < cols; c++) {
-          final i = row * cols + c;
-          if (c > 0) cells.add(SizedBox(width: gap));
-          cells.add(
-            Expanded(
-              child: i < ids.length
-                  ? _cell(context, ids, ids[i], compact)
-                  : const SizedBox.shrink(),
-            ),
+        Widget gridRow() {
+          final cells = <Widget>[];
+          for (var c = 0; c < cols; c++) {
+            final i = row * cols + c;
+            if (c > 0) cells.add(SizedBox(width: gap));
+            cells.add(
+              Expanded(
+                child: i < ids.length
+                    ? _cell(context, ids, ids[i], compact)
+                    : const SizedBox.shrink(),
+              ),
+            );
+          }
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: cells,
           );
         }
-        return Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: cells,
+
+        // A card alone in the last row takes the full width when it shows more
+        // items than a half-width card holds (see DisplayConfig.widenLastCard).
+        if (!widenLast || cols < 2 || row * cols != ids.length - 1) {
+          return gridRow();
+        }
+        final registry = context.read<HostRegistry>();
+        final host = registry.hosts[ids.last];
+        if (host == null) return gridRow();
+        return ListenableBuilder(
+          listenable: Listenable.merge([registry, host.changes]),
+          builder: (context, _) {
+            final config = context.read<DisplayConfig>();
+            final n = host.status == HostStatus.offline
+                ? 0
+                : visibleSlots(config, host, now: registry.clock()).length;
+            return n >= kWideCardMinItems
+                ? _cell(context, ids, ids.last, compact)
+                : gridRow();
+          },
         );
       },
     );
