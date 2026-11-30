@@ -106,6 +106,32 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('lone card in the last row spans the full width', (
+    tester,
+  ) async {
+    setScreen(tester, 780, 360);
+    final h = UiHarness(
+      hosts: [
+        makeHost('a', 'alpha'),
+        makeHost('b', 'beta'),
+        makeHost('c', 'gamma'),
+      ],
+    );
+    await tester.pumpWidget(h.app());
+    await tester.pump(const Duration(seconds: 1));
+    Rect card(String id) =>
+        tester.getRect(find.byKey(ValueKey('host-card-$id')));
+    expect(card('c').left, card('a').left);
+    expect(card('c').right, card('b').right);
+    expect(card('c').top, greaterThan(card('a').bottom));
+    expect(tester.takeException(), isNull);
+
+    h.config.widenLastCard = false;
+    await tester.pump();
+    expect(card('c').width, card('a').width);
+    expect(tester.takeException(), isNull);
+  });
+
   test('tablet columns scale with width', () {
     expect(dashboardColumns(const Size(800, 1280), Orientation.portrait), 2);
     expect(dashboardColumns(const Size(1280, 800), Orientation.landscape), 3);

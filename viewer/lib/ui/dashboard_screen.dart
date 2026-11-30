@@ -265,11 +265,18 @@ class _HostGridState extends State<_HostGrid> {
     final rows = (ids.list.length + cols - 1) ~/ cols;
     return KeyedSubtree(
       key: _viewportKey,
-      child: _list(rows, cols, ids.list, compact, gap),
+      child: _list(rows, cols, ids.list, compact, gap, config.widenLastCard),
     );
   }
 
-  Widget _list(int rows, int cols, List<String> ids, bool compact, double gap) {
+  Widget _list(
+    int rows,
+    int cols,
+    List<String> ids,
+    bool compact,
+    double gap,
+    bool widenLast,
+  ) {
     return ListView.separated(
       key: const ValueKey('host-grid'),
       controller: _scroll,
@@ -278,6 +285,11 @@ class _HostGridState extends State<_HostGrid> {
       itemCount: rows,
       separatorBuilder: (_, _) => SizedBox(height: gap),
       itemBuilder: (context, row) {
+        // A card alone in the last row takes the full width (see
+        // DisplayConfig.widenLastCard).
+        if (widenLast && cols > 1 && row * cols == ids.length - 1) {
+          return _cell(context, ids, ids.last, compact);
+        }
         final cells = <Widget>[];
         for (var c = 0; c < cols; c++) {
           final i = row * cols + c;

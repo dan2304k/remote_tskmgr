@@ -379,6 +379,15 @@ class _DisplaySection extends StatelessWidget {
           ),
         ),
         SwitchListTile(
+          key: const ValueKey('widen-last-card'),
+          title: const Text('Widen last card'),
+          subtitle: const Text(
+            'A card alone in the last row spans the full width',
+          ),
+          value: config.widenLastCard,
+          onChanged: (v) => config.widenLastCard = v,
+        ),
+        SwitchListTile(
           title: const Text('Show sparklines on cards'),
           value: config.showDetails,
           onChanged: (v) => config.showDetails = v,
