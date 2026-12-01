@@ -38,6 +38,7 @@ pub struct AmdGpu {
 impl AmdGpu {
     /// The `gpu_adapter` target if it is an AMD card exposing `gpu_busy_percent`, else (or
     /// with no target) the AMD card with the most VRAM (a discrete card beats an APU).
+    /// With `ctx.exact` only the target will do.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn probe(drm_root: &Path, ctx: &Ctx) -> Option<Self> {
         let list = if ctx.list.is_empty() {
@@ -54,6 +55,9 @@ impl AmdGpu {
             .as_ref()
             .and_then(|t| list.iter().filter(usable).find(|a| a.id == t.id))
             .or_else(|| {
+                if ctx.exact {
+                    return None;
+                }
                 list.iter()
                     .filter(usable)
                     .max_by_key(|a| (a.vram_total.unwrap_or(0), std::cmp::Reverse(a.index)))
@@ -383,5 +387,28 @@ mod tests {
         let (v, d) = AmdGpu::probe(t.path(), &ctx).unwrap().read();
         assert_eq!(v, Some(12.0));
         assert_eq!(d["adapter_index"], 0);
+    }
+
+    #[test]
+    fn exact_target_never_falls_back_to_another_card() {
+        let t = tempfile::tempdir().unwrap();
+        crate::gpu::adapters::two_amd_cards_for_tests(t.path());
+        // card0 stops exposing its load: a fallback would report the R9700 a second time.
+        std::fs::remove_file(t.path().join("card0/device/gpu_busy_percent")).unwrap();
+        let list = from_sysfs(t.path());
+        let ctx = |exact| Ctx {
+            list: list.clone(),
+            target: Some(list[0].clone()),
+            pinned: true,
+            strict: true,
+            exact,
+            ..Ctx::default()
+        };
+        assert_eq!(
+            AmdGpu::probe(t.path(), &ctx(false)).unwrap().adapter.index,
+            1,
+            "the primary keeps its old fallback"
+        );
+        assert!(AmdGpu::probe(t.path(), &ctx(true)).is_none());
     }
 }

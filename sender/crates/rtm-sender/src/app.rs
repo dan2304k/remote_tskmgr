@@ -137,7 +137,7 @@ pub fn build_packet(meta: &Meta, seq: u64, ts: u64, mut metrics: Vec<(String, Me
         if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             tracing::warn!(
                 ?dropped,
-                "packet over {PACKET_WARN_BYTES} bytes; dropped these metrics' detail (logged once)"
+                "packet over {PACKET_WARN_BYTES} bytes; left out these details (logged once)"
             );
         }
     }
@@ -152,23 +152,52 @@ fn packet_len(p: &Packet) -> usize {
 }
 
 /// Last resort against UDP fragmentation: while the packet is over `limit` bytes, remove the
-/// largest `detail` object. Returns the keys of the metrics that lost theirs.
+/// largest nested value (object or list) inside any `detail`, e.g. a GPU's `engines`, so the
+/// scalar facts (names, VRAM, temperatures) survive; when no nested value is left, remove the
+/// largest whole `detail`. Returns what was removed: `"gpu.engines"`, or `"gpu"` for a whole
+/// detail.
 pub fn trim_details(p: &mut Packet, limit: usize) -> Vec<String> {
+    use rtm_protocol::serde_json::Value;
+    let size = |v: &Value| v.to_string().len();
+    let order = |a: &(usize, String, Option<String>), b: &(usize, String, Option<String>)| {
+        a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2))
+    };
     let mut dropped = Vec::new();
     while packet_len(p) > limit {
-        let largest = p
-            .metrics
-            .iter()
-            .filter_map(|(k, m)| {
-                let d = m.get("detail")?;
-                Some((d.to_string().len(), k.clone()))
+        let details = || {
+            p.metrics
+                .iter()
+                .filter_map(|(k, m)| Some((k, m.get("detail")?.as_object()?)))
+        };
+        // Largest first; on a tie the first key in name order, so the result is stable.
+        let nested = details()
+            .flat_map(|(k, d)| {
+                d.iter()
+                    .filter(|(_, v)| v.is_object() || v.is_array())
+                    .map(move |(f, v)| (size(v), k.clone(), Some(f.clone())))
             })
-            .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-        let Some((_, key)) = largest else { break };
-        if let Some(m) = p.metrics.get_mut(&key).and_then(|m| m.as_object_mut()) {
-            m.remove("detail");
+            .max_by(order);
+        let pick = nested.or_else(|| {
+            details()
+                .map(|(k, _)| (size(&p.metrics[k.as_str()]["detail"]), k.clone(), None))
+                .max_by(order)
+        });
+        let Some((_, key, field)) = pick else { break };
+        let Some(m) = p.metrics.get_mut(&key).and_then(|m| m.as_object_mut()) else {
+            break;
+        };
+        match field {
+            Some(f) => {
+                if let Some(d) = m.get_mut("detail").and_then(Value::as_object_mut) {
+                    d.remove(&f);
+                }
+                dropped.push(format!("{key}.{f}"));
+            }
+            None => {
+                m.remove("detail");
+                dropped.push(key);
+            }
         }
-        dropped.push(key);
     }
     dropped
 }
@@ -200,6 +229,7 @@ pub fn diff(old: &Config, new: &Config) -> Changes {
             x.enabled,
             x.gpu_backend,
             x.gpu_adapter,
+            x.gpu_extra,
             x.disk_include,
             x.net_skip_prefixes,
         )
@@ -739,6 +769,49 @@ mod tests {
         assert!(len <= PACKET_WARN_BYTES, "{len} bytes");
         assert!(p.verify("secret"), "signed after trimming");
         assert_eq!(p.metrics["cpu"]["detail"]["cores_n"], 128);
+    }
+
+    #[test]
+    fn trim_drops_nested_values_before_whole_details() {
+        use rtm_protocol::serde_json::{json, Map, Value};
+        // A multi-GPU host: the scalar facts must survive, the per-engine lists may go.
+        let engines: Map<String, Value> = (0..40)
+            .map(|i| (format!("engine_{i}"), json!(1.5)))
+            .collect();
+        let gpu = |name: &str| -> Map<String, Value> {
+            json!({"name": name, "vram_total_mb": 16000, "engines": engines.clone()})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        let mut v = sample();
+        v[0].1 = v[0].1.clone().with_detail(gpu("AMD Radeon AI PRO R9700"));
+        v[1].1 = v[1]
+            .1
+            .clone()
+            .with_detail(gpu("NVIDIA GeForce RTX 5070 Ti"));
+        let p = build_packet(&meta(None), 1, 1, v.clone());
+        assert!(p.to_json().unwrap().len() <= PACKET_WARN_BYTES);
+        for k in ["cpu", "mem"] {
+            assert!(
+                p.metrics[k]["detail"].get("name").is_some(),
+                "{k} keeps its name"
+            );
+        }
+        let gone = ["cpu", "mem"]
+            .iter()
+            .filter(|k| p.metrics[**k]["detail"].get("engines").is_none())
+            .count();
+        assert!(gone >= 1);
+        // Reported as metric.field.
+        let mut q = build_packet(&meta(None), 1, 1, v);
+        for m in q.metrics.values_mut() {
+            if let Some(d) = m.get_mut("detail").and_then(|d| d.as_object_mut()) {
+                d.insert("engines".into(), json!(engines.clone()));
+            }
+        }
+        let r = trim_details(&mut q, PACKET_WARN_BYTES);
+        assert!(r.iter().all(|x| x.ends_with(".engines")), "{r:?}");
     }
 
     #[test]
