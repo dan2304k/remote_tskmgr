@@ -6,7 +6,7 @@ use crate::status::Status;
 use crossbeam_channel::Receiver;
 use eframe::egui;
 use rtm_collect::gpu::adapters::{self as gpu_adapters, Adapter};
-use rtm_collect::{GpuBackend, KNOWN_IDS};
+use rtm_collect::{GpuBackend, GpuExtra, KNOWN_IDS};
 use rtm_config::{
     parse_target_spec, BroadcastInterfaces, Config, TargetSpec, GPU_BACKENDS, MIN_INTERVAL_MS,
 };
@@ -45,6 +45,8 @@ pub struct Form {
     pub gpu_backend: GpuBackend,
     /// `metrics.gpu_adapter`: "auto", "#N" or part of a name.
     pub gpu_adapter: String,
+    /// `metrics.gpu_extra`: which other GPUs are sent as `gpu2`, `gpu3`, ...
+    pub gpu_extra: GpuExtra,
     pub disk_include: Vec<String>,
     pub start_minimized: bool,
     pub show_splash: bool,
@@ -82,6 +84,7 @@ impl std::fmt::Debug for Form {
             .field("metrics", &self.metrics)
             .field("gpu_backend", &self.gpu_backend)
             .field("gpu_adapter", &self.gpu_adapter)
+            .field("gpu_extra", &self.gpu_extra)
             .field("disk_include", &self.disk_include)
             .field("start_minimized", &self.start_minimized)
             .field("show_splash", &self.show_splash)
@@ -178,6 +181,39 @@ pub fn adapter_choice_label(list: &[Adapter], pin: &str) -> String {
     }
 }
 
+/// Human name for each `gpu_extra` choice.
+pub fn gpu_extra_label(e: GpuExtra) -> &'static str {
+    match e {
+        GpuExtra::Discrete => "Other discrete GPUs (recommended)",
+        GpuExtra::All => "All other GPUs, integrated too",
+        GpuExtra::None => "None: report one GPU",
+    }
+}
+
+/// What the other-GPUs setting will send, for the line under it: `"Also sent: GPU2 = .."`,
+/// or why nothing is. `None` when there is nothing to say (no other GPU, or turned off).
+pub fn extra_gpus_note(
+    list: &[Adapter],
+    pin: &str,
+    backend: GpuBackend,
+    extra: GpuExtra,
+) -> Option<String> {
+    let (primary, _) = gpu_adapters::resolve(list, pin);
+    let extras = gpu_adapters::extras(list, primary.as_ref(), extra);
+    if extras.is_empty() || backend == GpuBackend::None {
+        return None;
+    }
+    if !matches!(backend, GpuBackend::Auto | GpuBackend::Pdh) {
+        return Some("Other GPUs need the GPU backend Auto or PDH.".into());
+    }
+    let sent: Vec<String> = extras
+        .iter()
+        .enumerate()
+        .map(|(i, a)| format!("GPU{} = {}", i + 2, a.name))
+        .collect();
+    Some(format!("Also sent: {}.", sent.join(", ")))
+}
+
 /// Human name and a one-line explanation for each GPU backend (config values unchanged).
 pub fn gpu_label(b: GpuBackend) -> (&'static str, &'static str) {
     match b {
@@ -251,6 +287,7 @@ impl Form {
             metrics,
             gpu_backend: c.metrics.gpu_backend.parse().unwrap_or_default(),
             gpu_adapter: c.metrics.gpu_adapter.clone(),
+            gpu_extra: c.metrics.gpu_extra.parse().unwrap_or_default(),
             disk_include: c.metrics.disk_include.clone(),
             start_minimized: c.gui.start_minimized,
             show_splash: c.gui.show_splash,
@@ -318,6 +355,7 @@ impl Form {
             "" => "auto".to_string(),
             a => a.to_string(),
         };
+        c.metrics.gpu_extra = self.gpu_extra.as_str().to_string();
         c.metrics.disk_include = rows("disks", &self.disk_include, check_name, &mut errs);
         c.gui.start_minimized = self.start_minimized;
         c.gui.show_splash = self.show_splash;
@@ -833,6 +871,25 @@ fn gpu_adapter_ui(ui: &mut egui::Ui, f: &mut Form, adapters: &[Adapter]) {
         None => format!("{} GPU(s) detected.", adapters.len()),
     };
     ui.add(egui::Label::new(egui::RichText::new(note).small().weak()).wrap());
+    if adapters.len() < 2 {
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.label("Other GPUs");
+        egui::ComboBox::from_id_salt("gpu_extra")
+            .selected_text(gpu_extra_label(f.gpu_extra))
+            .width(260.0)
+            .show_ui(ui, |ui| {
+                for e in [GpuExtra::Discrete, GpuExtra::All, GpuExtra::None] {
+                    ui.selectable_value(&mut f.gpu_extra, e, gpu_extra_label(e));
+                }
+            })
+            .response
+            .on_hover_text("Each one is sent as its own metric: gpu2, gpu3, ...");
+    });
+    if let Some(n) = extra_gpus_note(adapters, &f.gpu_adapter, f.gpu_backend, f.gpu_extra) {
+        ui.add(egui::Label::new(egui::RichText::new(n).small().weak()).wrap());
+    }
 }
 
 /// Adapt a row check to `list_editor` (no hint for valid rows).
@@ -1093,6 +1150,49 @@ mod tests {
         assert_eq!(f.to_config().unwrap().metrics.gpu_adapter, "auto");
         f.gpu_adapter = "R9700".into();
         assert_eq!(f.to_config().unwrap().metrics.gpu_adapter, "R9700");
+    }
+
+    #[test]
+    fn extra_gpus_setting_and_note() {
+        let a = |i: usize, name: &str, vendor: u16, mb: u64| Adapter {
+            index: i,
+            name: name.into(),
+            id: format!("card{i}"),
+            vendor: Some(vendor),
+            vram_total: Some(mb << 20),
+            integrated: mb < 2048,
+        };
+        let list = vec![
+            a(0, "AMD Radeon(TM) Graphics", 0x1002, 512),
+            a(1, "AMD Radeon AI PRO R9700", 0x1002, 32768),
+            a(2, "NVIDIA GeForce RTX 5070 Ti", 0x10de, 16384),
+        ];
+        let note = |pin, b, e| extra_gpus_note(&list, pin, b, e);
+        assert_eq!(
+            note("auto", GpuBackend::Auto, GpuExtra::Discrete).unwrap(),
+            "Also sent: GPU2 = NVIDIA GeForce RTX 5070 Ti."
+        );
+        assert_eq!(
+            note("#2", GpuBackend::Pdh, GpuExtra::All).unwrap(),
+            "Also sent: GPU2 = AMD Radeon(TM) Graphics, GPU3 = AMD Radeon AI PRO R9700."
+        );
+        assert!(note("auto", GpuBackend::Nvml, GpuExtra::Discrete)
+            .unwrap()
+            .contains("Auto or PDH"));
+        assert_eq!(note("auto", GpuBackend::Auto, GpuExtra::None), None);
+        assert_eq!(note("auto", GpuBackend::None, GpuExtra::All), None);
+        assert_eq!(
+            extra_gpus_note(&list[..2], "auto", GpuBackend::Auto, GpuExtra::Discrete),
+            None,
+            "the only other GPU is integrated"
+        );
+
+        let mut f = Form::from_config(&custom());
+        assert_eq!(f.gpu_extra, GpuExtra::Discrete);
+        f.gpu_extra = GpuExtra::None;
+        assert_eq!(f.to_config().unwrap().metrics.gpu_extra, "none");
+        let labels = [GpuExtra::Discrete, GpuExtra::All, GpuExtra::None].map(gpu_extra_label);
+        assert!(labels.iter().all(|l| !l.is_empty()));
     }
 
     #[test]

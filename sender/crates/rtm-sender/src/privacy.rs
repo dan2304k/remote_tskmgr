@@ -10,12 +10,18 @@ use rtm_protocol::Metric;
 pub fn anonymise(metrics: &mut [(String, Metric)]) {
     for (key, m) in metrics.iter_mut() {
         let Some(d) = m.detail.as_mut() else { continue };
-        if key == "gpu" {
+        if is_gpu_key(key) {
             anonymise_gpu(d);
         }
         renumber_keys(d, "disks", "disk");
         renumber_keys(d, "sensors", "sensor");
     }
+}
+
+/// `gpu`, and `gpu2`, `gpu3`, ... for the other GPUs.
+fn is_gpu_key(key: &str) -> bool {
+    key.strip_prefix("gpu")
+        .is_some_and(|n| n.is_empty() || n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn gpu_label(index: impl std::fmt::Display) -> Value {
@@ -188,5 +194,25 @@ mod tests {
         assert_eq!(m[0].1.detail.as_ref().unwrap()["name"], "GPU #0");
         assert!(m[1].1.detail.is_none());
         anonymise(&mut []);
+    }
+
+    #[test]
+    fn extra_gpus_are_anonymised_too() {
+        let gpu = |name, index| {
+            Metric::percent("GPU2", Some(3.0)).with_detail(obj(json!({
+                "name": name, "adapter_index": index, "adapter": "0x00000000_0x0000c2b6"
+            })))
+        };
+        let mut m = vec![
+            ("gpu2".into(), gpu("NVIDIA GeForce RTX 5070 Ti", 1)),
+            ("gpu13".into(), gpu("AMD Radeon AI PRO R9700", 0)),
+            ("gpux".into(), gpu("Keep Me", 0)),
+        ];
+        anonymise(&mut m);
+        let d = |i: usize| m[i].1.detail.clone().unwrap();
+        assert_eq!(d(0)["name"], "GPU #1");
+        assert!(d(0).get("adapter").is_none());
+        assert_eq!(d(1)["name"], "GPU #0");
+        assert_eq!(d(2)["name"], "Keep Me", "not a GPU metric key");
     }
 }

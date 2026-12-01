@@ -54,17 +54,26 @@ fn norm(s: &str) -> String {
         .collect()
 }
 
-/// Which NVML device serves `target`, given the NVML device names in index order.
+/// Which NVML device serves `target`, given the NVML device names in index order: the one
+/// with a matching name (with several identical cards, the k-th match for the k-th such
+/// adapter), else the k-th device for the k-th NVIDIA adapter, else 0.
 pub(crate) fn device_for(target: Option<&Adapter>, list: &[Adapter], names: &[String]) -> u32 {
     let Some(t) = target.filter(|t| t.is_nvidia()) else {
         return 0;
     };
     let tn = norm(&t.name);
-    if let Some(i) = names.iter().position(|n| {
+    let same = |n: &str| {
         let n = norm(n);
-        !n.is_empty() && (n.contains(&tn) || tn.contains(&n))
-    }) {
-        return i as u32;
+        !n.is_empty() && !tn.is_empty() && (n.contains(&tn) || tn.contains(&n))
+    };
+    let matches: Vec<usize> = (0..names.len()).filter(|&i| same(&names[i])).collect();
+    if !matches.is_empty() {
+        let k = list
+            .iter()
+            .filter(|a| a.is_nvidia() && same(&a.name))
+            .position(|a| a.index == t.index)
+            .unwrap_or(0);
+        return *matches.get(k).unwrap_or(&matches[0]) as u32;
     }
     let k = list
         .iter()
@@ -269,5 +278,17 @@ mod tests {
             "not NVIDIA: default"
         );
         assert_eq!(device_for(None, &[], &names), 0);
+    }
+
+    #[test]
+    fn identical_cards_get_their_own_device() {
+        let list = [
+            fake(0, "NVIDIA GeForce RTX 4090", "a", 0x10de, 24576),
+            fake(1, "AMD Radeon AI PRO R9700", "b", 0x1002, 32768),
+            fake(2, "NVIDIA GeForce RTX 4090", "c", 0x10de, 24576),
+        ];
+        let names = vec!["NVIDIA GeForce RTX 4090".to_string(); 2];
+        assert_eq!(device_for(Some(&list[0]), &list, &names), 0);
+        assert_eq!(device_for(Some(&list[2]), &list, &names), 1);
     }
 }

@@ -51,11 +51,14 @@ def r1(x):
 
 
 class FakeHost:
-    def __init__(self, name, os_name, cores, gpu, mem_total_mb, extra_fan=False, seed_id=None):
+    def __init__(self, name, os_name, cores, gpu, mem_total_mb, extra_fan=False, seed_id=None,
+                 gpu2=None):
         self.id = seed_id or str(uuid.uuid4())
         self.name = name
         self.os = os_name
         self.gpu = gpu  # None | dict(name=, vram_total_mb=, backend=, null=bool)
+        self.gpu2 = gpu2  # None | dict(name=, vram_total_mb=, backend=): a second GPU, sent as gpu2
+        self.gpu2_util = Walk(0, 100)
         self.cores = [Walk(0, 100) for _ in range(cores)]
         self.gpu_util = Walk(0, 100)
         self.gpu_temp = Walk(35, 85)
@@ -97,6 +100,14 @@ class FakeHost:
                                              "vram_total_mb": g["vram_total_mb"],
                                              "temp_c": round(self.gpu_temp.next()),
                                              "backend": g["backend"]}}
+        if self.gpu2 is not None:
+            g = self.gpu2
+            util = r1(self.gpu2_util.next())
+            metrics["gpu2"] = {"v": util, "unit": "%", "label": "GPU2", "min": 0, "max": 100,
+                               "detail": {"name": g["name"],
+                                          "vram_used_mb": int(g["vram_total_mb"] * (0.1 + util / 200)),
+                                          "vram_total_mb": g["vram_total_mb"],
+                                          "backend": g["backend"]}}
         metrics["mem"] = {"v": r1(mem_pct), "unit": "%", "label": "MEM", "min": 0, "max": 100,
                           "detail": {"used_mb": int(self.mem_total * mem_pct / 100), "total_mb": self.mem_total,
                                      "swap_used_mb": 0, "swap_total_mb": 2048}}
@@ -127,7 +138,8 @@ def default_hosts():
                  seed_id="fake-0001-linux-nvidia"),
         FakeHost("gaming-pc", "windows", 12,
                  {"name": "AMD Radeon RX 6800", "vram_total_mb": 16384, "backend": "pdh"}, 65536,
-                 extra_fan=True, seed_id="fake-0002-windows-amd"),
+                 extra_fan=True, seed_id="fake-0002-windows-amd",
+                 gpu2={"name": "NVIDIA GeForce RTX 4060", "vram_total_mb": 8192, "backend": "windows-pdh"}),
         FakeHost("laptop", "linux", 4,
                  {"name": "Intel Iris Xe", "backend": "intel-sysfs", "null": True}, 16384,
                  seed_id="fake-0003-linux-intel"),
