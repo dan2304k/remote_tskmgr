@@ -93,11 +93,10 @@ void main() {
       ..udpPort = 48001
       ..tcpEnabled = false
       ..tcpPort = 48002
-      ..sharedSecret = 's3cret'
-      ..widenLastCard = false;
-    expect(n, 9);
+      ..sharedSecret = 's3cret';
+    expect(n, 8);
     c.showDetails = false;
-    expect(n, 9, reason: 'unchanged value does not notify');
+    expect(n, 8, reason: 'unchanged value does not notify');
     c.setSlotStyle('disk', TileStyle.sparkline);
     c.reorder(3, 0);
     await settle();
@@ -115,7 +114,6 @@ void main() {
     expect(d.tcpEnabled, isFalse);
     expect(d.tcpPort, 48002);
     expect(d.sharedSecret, 's3cret');
-    expect(d.widenLastCard, isFalse);
     expect(d.slots.map((s) => s.key), ['disk', 'cpu', 'gpu', 'mem']);
     expect(d.slots.first.style, TileStyle.sparkline);
   });

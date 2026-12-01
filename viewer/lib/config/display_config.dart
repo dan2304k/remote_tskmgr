@@ -129,7 +129,6 @@ class DisplayConfig extends ChangeNotifier {
   double _peakHoldSeconds = kDefaultPeakHoldSeconds;
   int _smoothingWindowMs = kDefaultSmoothingWindowMs;
   bool _smoothAnimation = true;
-  bool _widenLastCard = true;
   final List<String> _hostOrder = [];
 
   bool get showDetails => _showDetails;
@@ -184,12 +183,6 @@ class DisplayConfig extends ChangeNotifier {
   bool get smoothAnimation => _smoothAnimation;
   set smoothAnimation(bool v) =>
       _set(_smoothAnimation != v, () => _smoothAnimation = v);
-
-  /// A card alone in the last row of a multi-column dashboard spans the full width,
-  /// so its tiles get the whole row instead of half of it.
-  bool get widenLastCard => _widenLastCard;
-  set widenLastCard(bool v) =>
-      _set(_widenLastCard != v, () => _widenLastCard = v);
 
   /// Manual host-card order (host ids); empty = automatic (live first, then name).
   /// Hosts missing from the list are shown after the listed ones, automatically
@@ -268,7 +261,6 @@ class DisplayConfig extends ChangeNotifier {
     'peakHoldSeconds': _peakHoldSeconds,
     'smoothingWindowMs': _smoothingWindowMs,
     'smoothAnimation': _smoothAnimation,
-    'widenLastCard': _widenLastCard,
     'hostOrder': [..._hostOrder],
     kSlotsMigratedV2Key: true,
     kSparklinesDefaultOnKey: true,
@@ -382,7 +374,6 @@ class DisplayConfig extends ChangeNotifier {
     _peakHoldSeconds = kDefaultPeakHoldSeconds;
     _smoothingWindowMs = kDefaultSmoothingWindowMs;
     _smoothAnimation = true;
-    _widenLastCard = true;
     _hostOrder.clear();
   }
 
@@ -465,8 +456,6 @@ class DisplayConfig extends ChangeNotifier {
     }
     final smoothAnim = json['smoothAnimation'];
     if (smoothAnim is bool) _smoothAnimation = smoothAnim;
-    final widen = json['widenLastCard'];
-    if (widen is bool) _widenLastCard = widen;
     return migrated;
   }
 }
