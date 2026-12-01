@@ -89,7 +89,8 @@ impl Collector for TempCollector {
         let mut d = detail();
         d.insert("sensors".into(), Value::Object(sensors));
         Some(Metric {
-            v: cpu_hot.or(hottest),
+            // Clamp to the declared min: VM / broken sensors can read slightly below 0.
+            v: cpu_hot.or(hottest).map(|t| t.max(0.0)),
             unit: "°C".into(),
             label: "TEMP".into(),
             min: Some(0.0),
