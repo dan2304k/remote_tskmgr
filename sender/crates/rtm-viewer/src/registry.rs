@@ -125,6 +125,19 @@ impl Registry {
     /// Accept `p` unless it is a duplicate / reordered packet from a known host, or the host
     /// table is full of live hosts. Returns whether it was accepted.
     pub fn ingest(&mut self, p: &Packet, source: &str, local: bool, now: Instant) -> bool {
+        self.ingest_with(p, displayable_metrics(p), source, local, now)
+    }
+
+    /// [`Registry::ingest`] with the metrics already decoded by [`displayable_metrics`]
+    /// (done before taking the hub lock).
+    pub fn ingest_with(
+        &mut self,
+        p: &Packet,
+        metrics: Vec<(String, Metric)>,
+        source: &str,
+        local: bool,
+        now: Instant,
+    ) -> bool {
         if let Some(h) = self.hosts.get(&p.id) {
             let same_run = p.ts.abs_diff(h.ts) <= REORDER_WINDOW_MS;
             if p.seq <= h.seq && same_run && !is_seq_restart(p.seq, h.seq) {
@@ -135,7 +148,6 @@ impl Registry {
             self.rejected_hosts += 1;
             return false;
         }
-        let metrics = displayable_metrics(p);
         let h = self.hosts.entry(p.id.clone()).or_insert_with(|| Host {
             id: p.id.clone(),
             name: String::new(),

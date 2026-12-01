@@ -215,9 +215,7 @@ fn udp_loop(sock: UdpSocket, hub: SharedHub, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::SeqCst) {
         match sock.recv_from(&mut buf) {
             Ok((n, src)) => {
-                let source = format!("{src} udp");
-                hub.lock()
-                    .ingest_bytes(&buf[..n], &source, Instant::now(), rtm_protocol::now_ms());
+                crate::receive(&hub, &buf[..n], &format!("{src} udp"));
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(e) if is_msg_too_big(&e) => hub.lock().record_reject(
@@ -377,8 +375,7 @@ fn tcp_read_loop(
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            hub.lock()
-                .ingest_bytes(line, &source, Instant::now(), rtm_protocol::now_ms());
+            crate::receive(hub, line, &source);
         }
         if buf.len() > MAX_PACKET_BYTES {
             too_long(hub, &source);

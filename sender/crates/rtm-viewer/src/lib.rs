@@ -19,7 +19,7 @@ pub mod ui;
 use intake::Reject;
 use parking_lot::Mutex;
 use registry::Registry;
-use rtm_protocol::Packet;
+use rtm_protocol::{Metric, Packet};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,12 +29,50 @@ pub const ERROR_TTL: Duration = Duration::from_secs(30);
 /// Window for [`Hub::packet_rate`].
 pub const RATE_WINDOW: Duration = Duration::from_secs(5);
 
+/// A packet checked and decoded without holding the hub lock (see [`prepare`]).
+#[derive(Debug)]
+pub struct Prepared {
+    packet: Packet,
+    metrics: Vec<(String, Metric)>,
+    /// The secret the auth check used ("" = none). [`Hub::commit`] re-checks if it changed.
+    secret: Arc<str>,
+}
+
+/// The expensive, lock-free part of receiving a packet: size and structure limits, JSON
+/// decoding, HMAC and clock window (when `secret` is set), and decoding the metrics for
+/// display. The replay check and the host table need the hub; [`Hub::commit`] does those.
+pub fn prepare(bytes: &[u8], secret: Arc<str>, now_ms: u64) -> Result<Prepared, Reject> {
+    let packet = intake::parse(bytes)?;
+    if !secret.is_empty() {
+        intake::check_auth(&packet, &secret, now_ms)?;
+    }
+    let metrics = intake::displayable_metrics(&packet);
+    Ok(Prepared {
+        packet,
+        metrics,
+        secret,
+    })
+}
+
+/// Receive one datagram or TCP line into `hub`: [`prepare`] with no lock held, then a short
+/// [`Hub::commit`]. A flood of packets therefore never holds the lock the window draws from
+/// for longer than a table update. Returns whether a packet was accepted.
+pub fn receive(hub: &SharedHub, bytes: &[u8], source: &str) -> bool {
+    let secret = hub.lock().secret();
+    let prepared = prepare(bytes, secret, rtm_protocol::now_ms());
+    hub.lock()
+        .commit(prepared, source, Instant::now(), rtm_protocol::now_ms())
+}
+
 /// Everything received so far, shared by the listener threads and the window.
 #[derive(Debug, Default)]
 pub struct Hub {
     pub registry: Registry,
-    secret: String,
+    secret: Arc<str>,
     show_local: bool,
+    /// This PC's sender id, learnt from its first in-process packet (also while its card is
+    /// hidden), so its own broadcasts looping back are never shown as another host.
+    local_id: Option<String>,
     /// Last accepted signed (ts, seq) per id, for replay rejection.
     last_signed: HashMap<String, (u64, u64)>,
     pub accepted: u64,
@@ -50,10 +88,15 @@ pub type SharedHub = Arc<Mutex<Hub>>;
 impl Hub {
     /// Empty = accept unsigned packets. A change forgets the replay table.
     pub fn set_secret(&mut self, secret: &str) {
-        if self.secret != secret {
-            self.secret = secret.to_string();
+        if *self.secret != *secret {
+            self.secret = secret.into();
             self.last_signed.clear();
         }
+    }
+
+    /// The current secret (cheap to clone), for [`prepare`].
+    pub fn secret(&self) -> Arc<str> {
+        self.secret.clone()
     }
 
     pub fn show_local(&self) -> bool {
@@ -79,19 +122,38 @@ impl Hub {
 
     /// One datagram or TCP line from `source` ("ip:port udp"). `now_ms` is the wall clock
     /// (for the auth time window). Returns whether a packet was accepted.
+    /// Does all the work under this lock; the listener uses [`receive`] instead.
     pub fn ingest_bytes(&mut self, bytes: &[u8], source: &str, now: Instant, now_ms: u64) -> bool {
-        let p = match intake::parse(bytes) {
-            Ok(p) => p,
+        let prepared = prepare(bytes, self.secret(), now_ms);
+        self.commit(prepared, source, now, now_ms)
+    }
+
+    /// The locked part of receiving: record a rejection, or run the replay check and update
+    /// the host table. If the secret changed since [`prepare`], the auth check is redone.
+    pub fn commit(
+        &mut self,
+        prepared: Result<Prepared, Reject>,
+        source: &str,
+        now: Instant,
+        now_ms: u64,
+    ) -> bool {
+        let Prepared {
+            packet: p, metrics, ..
+        } = match prepared {
+            Ok(pr) if *pr.secret != *self.secret && !self.secret.is_empty() => {
+                if let Err(r) = intake::check_auth(&pr.packet, &self.secret, now_ms) {
+                    self.record_reject(r, source, now);
+                    return false;
+                }
+                pr
+            }
+            Ok(pr) => pr,
             Err(r) => {
                 self.record_reject(r, source, now);
                 return false;
             }
         };
         if !self.secret.is_empty() {
-            if let Err(r) = intake::check_auth(&p, &self.secret, now_ms) {
-                self.record_reject(r, source, now);
-                return false;
-            }
             if let Some(&(ts, seq)) = self.last_signed.get(&p.id) {
                 if p.ts <= ts {
                     if p.ts == ts && p.seq == seq {
@@ -110,24 +172,40 @@ impl Hub {
                 }
             }
         }
-        // Our own broadcasts loop back; the in-process copy already counted.
-        if self.registry.get(&p.id).is_some_and(|h| h.local) {
+        // Our own broadcasts loop back: the in-process copy is the truth, and with "Show this
+        // PC" off they must not turn up as another host either.
+        if self.local_id.as_deref() == Some(p.id.as_str()) {
             self.registry.duplicates += 1;
             return false;
         }
-        self.accept(&p, source, false, now)
+        self.accept(&p, metrics, source, false, now)
     }
 
     /// This PC's own packet, straight from the sender loop (trusted, never signed-checked).
     pub fn ingest_local(&mut self, p: &Packet, now: Instant) -> bool {
+        if self.local_id.as_deref() != Some(p.id.as_str()) {
+            // First packet, or the sender id was changed in the config.
+            if let Some(old) = self.local_id.replace(p.id.clone()) {
+                self.registry.remove(&old);
+            }
+            // A copy that arrived over the network before we knew the id.
+            self.registry.remove(&p.id);
+        }
         if !self.show_local {
             return false;
         }
-        self.accept(p, "this PC", true, now)
+        self.accept(p, intake::displayable_metrics(p), "this PC", true, now)
     }
 
-    fn accept(&mut self, p: &Packet, source: &str, local: bool, now: Instant) -> bool {
-        if !self.registry.ingest(p, source, local, now) {
+    fn accept(
+        &mut self,
+        p: &Packet,
+        metrics: Vec<(String, Metric)>,
+        source: &str,
+        local: bool,
+        now: Instant,
+    ) -> bool {
+        if !self.registry.ingest_with(p, metrics, source, local, now) {
             return false;
         }
         if !self.secret.is_empty() {
@@ -334,9 +412,61 @@ mod tests {
         hub.set_show_local(false);
         assert!(hub.registry.get("me").is_none());
         assert!(!hub.ingest_local(&pkt("me", 3, 3000), t));
+        // "Show this PC" off: our looped broadcast must not come back as another host.
+        let looped = pkt("me", 4, 4000).to_json().unwrap();
+        assert!(!hub.ingest_bytes(looped.as_bytes(), "x", t, 4000));
+        assert!(hub.registry.get("me").is_none());
         let other = pkt("b", 1, 1000).to_json().unwrap();
         assert!(hub.ingest_bytes(other.as_bytes(), "x", t, 1000));
         assert_eq!(hub.error_count(), 0);
+    }
+
+    #[test]
+    fn local_id_learnt_while_hidden_and_followed_when_changed() {
+        let t = Instant::now();
+        let mut hub = Hub::default(); // show_local off
+                                      // Our broadcast heard before the first in-process packet: shown for now...
+        let early = pkt("me", 1, 1000).to_json().unwrap();
+        assert!(hub.ingest_bytes(early.as_bytes(), "x", t, 1000));
+        // ...and dropped as soon as the sender loop tells us our id.
+        assert!(!hub.ingest_local(&pkt("me", 2, 2000), t));
+        assert!(hub.registry.is_empty());
+        let looped = pkt("me", 3, 3000).to_json().unwrap();
+        assert!(!hub.ingest_bytes(looped.as_bytes(), "x", t, 3000));
+        // The id changed in the config: the old one is an ordinary host again.
+        hub.set_show_local(true);
+        assert!(hub.ingest_local(&pkt("new-me", 1, 4000), t));
+        let old = pkt("me", 9, 5000).to_json().unwrap();
+        assert!(hub.ingest_bytes(old.as_bytes(), "x", t, 5000));
+        assert!(!hub.registry.get("me").unwrap().local);
+        assert!(hub.registry.get("new-me").unwrap().local);
+    }
+
+    #[test]
+    fn receive_prepares_outside_the_lock_and_rechecks_a_changed_secret() {
+        let hub: SharedHub = Default::default();
+        let mut p = pkt("a", 1, rtm_protocol::now_ms());
+        p.sign("old");
+        let bytes = p.to_json().unwrap();
+        hub.lock().set_secret("old");
+        assert!(receive(&hub, bytes.as_bytes(), "x"));
+        // Prepared under the old secret, committed after it changed: rejected.
+        let mut p2 = pkt("a", 2, rtm_protocol::now_ms() + 1);
+        p2.sign("old");
+        let prepared = prepare(
+            p2.to_json().unwrap().as_bytes(),
+            hub.lock().secret(),
+            rtm_protocol::now_ms(),
+        );
+        assert!(prepared.is_ok());
+        let mut h = hub.lock();
+        h.set_secret("new");
+        assert!(!h.commit(prepared, "x", Instant::now(), rtm_protocol::now_ms()));
+        assert_eq!(h.auth_failures, 1);
+        // A parse failure from prepare is recorded by commit.
+        let bad = prepare(b"{", h.secret(), 0);
+        assert!(!h.commit(bad, "x", Instant::now(), 0));
+        assert_eq!(h.parse_errors, 1);
     }
 
     #[test]
