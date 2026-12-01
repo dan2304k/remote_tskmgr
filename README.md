@@ -140,6 +140,10 @@ git push origin v1.2.3
 `--cleanup=whitespace` keeps the lines starting with `#` (Markdown headings), which git would
 otherwise drop. A tag without a body gets GitHub's generated notes.
 
+A tag with a hyphen, such as `v1.2.3-rc1`, builds the same assets into a **draft pre-release** for
+testing: only maintainers see it, and it never becomes "Latest". When it tests well, tag the same
+commit `v1.2.3`.
+
 License: MIT.
 
 ## Attribution
