@@ -117,3 +117,7 @@ jobs:
           files: assets/*
           body_path: ${{ runner.temp }}/notes.md
           generate_release_notes: ${{ steps.notes.outputs.generate }}
+          # A tag with a hyphen (v1.2.3-rc1) is a test build: a draft pre-release, visible
+          # only to the repository's maintainers and never "Latest".
+          draft: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
