@@ -106,6 +106,111 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  Map<String, Metric> fiveMetrics() => {
+    ...standardMetrics(),
+    'net': const Metric(v: 0.5, unit: 'MB/s', label: 'NET'),
+  };
+
+  testWidgets('landscape: a card with 5+ items gets a full-width row', (
+    tester,
+  ) async {
+    // Tall enough for three rows; still 2 columns.
+    setScreen(tester, 1000, 900);
+    final h = UiHarness(
+      hosts: [
+        makeHost('a', 'alpha'),
+        makeHost('b', 'beta', metrics: fiveMetrics()),
+        makeHost('c', 'gamma'),
+      ],
+    );
+    h.config.ensureSlot('net');
+    h.config.setHostOrder(['a', 'b', 'c']);
+    await tester.pumpWidget(h.app());
+    await tester.pump(const Duration(seconds: 1));
+    Rect card(String id) =>
+        tester.getRect(find.byKey(ValueKey('host-card-$id')));
+    final full = card('b');
+    // a stays column-width, alone in its row; b has its own full row; c follows.
+    expect(card('a').width, lessThan(full.width / 2 + 1));
+    expect(full.left, card('a').left);
+    expect(full.top, greaterThan(card('a').bottom));
+    expect(card('c').top, greaterThan(full.bottom));
+    expect(card('c').width, card('a').width);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('landscape: two hosts with 5+ items are both full width', (
+    tester,
+  ) async {
+    setScreen(tester, 780, 360);
+    final h = UiHarness(
+      hosts: [
+        makeHost('a', 'alpha', metrics: fiveMetrics()),
+        makeHost('b', 'beta', metrics: fiveMetrics()),
+      ],
+    );
+    h.config.ensureSlot('net');
+    await tester.pumpWidget(h.app());
+    await tester.pump(const Duration(seconds: 1));
+    final a = tester.getRect(find.byKey(const ValueKey('host-card-a')));
+    final b = tester.getRect(find.byKey(const ValueKey('host-card-b')));
+    expect(a.width, b.width);
+    expect(a.left, b.left);
+    expect(b.top, greaterThan(a.bottom));
+    // The five tiles sit on one row.
+    final ys = {
+      for (final k in ['cpu', 'gpu', 'mem', 'disk', 'net'])
+        tester.getTopLeft(find.byKey(ValueKey('tile-a-$k'))).dy,
+    };
+    expect(ys, hasLength(1));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a card widens when a 5th item starts arriving', (tester) async {
+    setScreen(tester, 780, 360);
+    final h = UiHarness(hosts: [makeHost('a', 'alpha'), makeHost('b', 'beta')]);
+    h.config.ensureSlot('net');
+    await tester.pumpWidget(h.app());
+    await tester.pump(const Duration(seconds: 1));
+    Rect card(String id) =>
+        tester.getRect(find.byKey(ValueKey('host-card-$id')));
+    expect(card('a').top, card('b').top, reason: 'side by side');
+
+    final b = h.registry.hosts['b']!;
+    b.latest.metrics['net'] = const Metric(v: 0.5, unit: 'MB/s', label: 'NET');
+    b.metricLastSeen['net'] = b.lastSeen;
+    b.notifyChanged();
+    await tester.pump();
+    expect(card('b').top, greaterThan(card('a').bottom));
+    expect(card('b').width, greaterThan(card('a').width * 1.5));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('portrait phone ignores wide cards', (tester) async {
+    setScreen(tester, 360, 1200);
+    final h = UiHarness(
+      hosts: [
+        makeHost('a', 'alpha', metrics: fiveMetrics()),
+        makeHost('b', 'beta'),
+      ],
+    );
+    h.config.ensureSlot('net');
+    await tester.pumpWidget(h.app());
+    await tester.pump(const Duration(seconds: 1));
+    final a = tester.getRect(find.byKey(const ValueKey('host-card-a')));
+    final b = tester.getRect(find.byKey(const ValueKey('host-card-b')));
+    expect(a.width, b.width);
+    expect(tester.takeException(), isNull);
+  });
+
+  test('gridRows keeps order and gives wide ids their own row', () {
+    String flat(List<List<String>> g) => g.map((r) => r.join()).join('|');
+    expect(flat(gridRows(['a', 'b', 'c'], 2, {})), 'ab|c');
+    expect(flat(gridRows(['a', 'b', 'c'], 2, {'b'})), 'a|b|c');
+    expect(flat(gridRows(['a', 'b', 'c', 'd'], 2, {'a'})), 'a|bc|d');
+    expect(flat(gridRows(['a', 'b'], 1, {'a', 'b'})), 'a|b');
+  });
+
   test('tablet columns scale with width', () {
     expect(dashboardColumns(const Size(800, 1280), Orientation.portrait), 2);
     expect(dashboardColumns(const Size(1280, 800), Orientation.landscape), 3);
