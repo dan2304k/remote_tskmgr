@@ -14,6 +14,40 @@ import 'settings_screen.dart';
 import 'theme.dart';
 import 'widgets/host_card.dart';
 
+/// In a multi-column grid, a card showing at least this many items gets a full-width
+/// row of its own; fewer fit a column-width card on one line.
+const int kWideCardMinItems = 5;
+
+/// Whether [host]'s card takes a full row in a multi-column grid: it is not offline and
+/// shows at least [kWideCardMinItems] items.
+bool isWideCard(DisplayConfig config, HostState host, DateTime now) =>
+    host.status != HostStatus.offline &&
+    visibleSlots(config, host, now: now).length >= kWideCardMinItems;
+
+/// Splits [ids] into grid rows of up to [cols] cards; with more than one column, each id
+/// in [wide] gets a row of its own. Order is kept, so a narrow card before a wide one
+/// may be left alone in its row.
+List<List<String>> gridRows(List<String> ids, int cols, Set<String> wide) {
+  final rows = <List<String>>[];
+  var pending = <String>[];
+  void flush() {
+    if (pending.isNotEmpty) rows.add(pending);
+    pending = [];
+  }
+
+  for (final id in ids) {
+    if (cols > 1 && wide.contains(id)) {
+      flush();
+      rows.add([id]);
+    } else {
+      pending.add(id);
+      if (pending.length >= cols) flush();
+    }
+  }
+  flush();
+  return rows;
+}
+
 /// Column count for the host grid. Phones (shortest side < 600): 1 in portrait,
 /// 2 in landscape. Tablets: one column per ~420 dp, 2..3.
 int dashboardColumns(Size size, Orientation o) {
@@ -199,8 +233,20 @@ class _HostGridState extends State<_HostGrid> {
   /// Height of the edge band that triggers auto-scroll while dragging.
   static const double _edge = 72;
 
+  late final _WideCards _wide;
+
+  @override
+  void initState() {
+    super.initState();
+    _wide = _WideCards(
+      context.read<HostRegistry>(),
+      context.read<DisplayConfig>(),
+    );
+  }
+
   @override
   void dispose() {
+    _wide.dispose();
     _autoScroll?.cancel();
     _scroll.dispose();
     super.dispose();
@@ -262,30 +308,45 @@ class _HostGridState extends State<_HostGrid> {
     final compact = phoneLandscape || config.density == GridDensity.compact;
     final gap = compact ? 8.0 : 12.0;
 
-    final rows = (ids.list.length + cols - 1) ~/ cols;
     return KeyedSubtree(
       key: _viewportKey,
-      child: _list(rows, cols, ids.list, compact, gap),
+      child: ValueListenableBuilder<Set<String>>(
+        valueListenable: _wide,
+        builder: (context, wide, _) {
+          final rows = gridRows(ids.list, cols, wide);
+          return _list(rows, cols, ids.list, compact, gap);
+        },
+      ),
     );
   }
 
-  Widget _list(int rows, int cols, List<String> ids, bool compact, double gap) {
+  Widget _list(
+    List<List<String>> rows,
+    int cols,
+    List<String> ids,
+    bool compact,
+    double gap,
+  ) {
     return ListView.separated(
       key: const ValueKey('host-grid'),
       controller: _scroll,
       // 4 dp below the compact AppBar, whatever the density.
       padding: EdgeInsets.fromLTRB(gap, 4, gap, gap * 2),
-      itemCount: rows,
+      itemCount: rows.length,
       separatorBuilder: (_, _) => SizedBox(height: gap),
-      itemBuilder: (context, row) {
+      itemBuilder: (context, r) {
+        final row = rows[r];
+        // A wide card (see isWideCard) has the row to itself.
+        if (cols > 1 && row.length == 1 && _wide.value.contains(row.first)) {
+          return _cell(context, ids, row.first, compact);
+        }
         final cells = <Widget>[];
         for (var c = 0; c < cols; c++) {
-          final i = row * cols + c;
           if (c > 0) cells.add(SizedBox(width: gap));
           cells.add(
             Expanded(
-              child: i < ids.length
-                  ? _cell(context, ids, ids[i], compact)
+              child: c < row.length
+                  ? _cell(context, ids, row[c], compact)
                   : const SizedBox.shrink(),
             ),
           );
@@ -354,6 +415,57 @@ class _HostGridState extends State<_HostGrid> {
         ),
       ),
     );
+  }
+}
+
+/// Ids of the hosts whose cards are wide ([isWideCard]). Recomputed on every host,
+/// registry or config change, but notifies only when the set itself changes, so the
+/// grid does not rebuild for each packet.
+class _WideCards extends ValueNotifier<Set<String>> {
+  _WideCards(this._registry, this._config) : super(const {}) {
+    _registry.addListener(_onRegistry);
+    _config.addListener(_update);
+    _onRegistry();
+  }
+
+  final HostRegistry _registry;
+  final DisplayConfig _config;
+  final Map<String, (HostState, Listenable)> _watched = {};
+
+  void _onRegistry() {
+    // Follow the host set: hosts come and go, and a re-heard host is a new object.
+    for (final id in _watched.keys.toList()) {
+      final (host, l) = _watched[id]!;
+      if (!identical(_registry.hosts[id], host)) {
+        l.removeListener(_update);
+        _watched.remove(id);
+      }
+    }
+    for (final h in _registry.hosts.values) {
+      if (_watched.containsKey(h.id)) continue;
+      h.changes.addListener(_update);
+      _watched[h.id] = (h, h.changes);
+    }
+    _update();
+  }
+
+  void _update() {
+    final now = _registry.clock();
+    final next = {
+      for (final h in _registry.hosts.values)
+        if (isWideCard(_config, h, now)) h.id,
+    };
+    if (!setEquals(next, value)) value = next;
+  }
+
+  @override
+  void dispose() {
+    _registry.removeListener(_onRegistry);
+    _config.removeListener(_update);
+    for (final (_, l) in _watched.values) {
+      l.removeListener(_update);
+    }
+    super.dispose();
   }
 }
 
