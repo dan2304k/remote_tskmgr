@@ -72,6 +72,7 @@ struct Tray {
     intervals: Vec<(u64, CheckMenuItem)>,
     pause: MenuItem,
     settings: MenuId,
+    viewer: MenuId,
     open_log: MenuId,
     open_config: MenuId,
     quit: MenuId,
@@ -95,6 +96,7 @@ impl Tray {
             .collect();
         let pause = MenuItem::new("Pause sending", true, None);
         let settings = MenuItem::new("Settings…", true, None);
+        let viewer = MenuItem::new("Viewer…", true, None);
         let open_log = MenuItem::new("Open log file", true, None);
         let open_config = MenuItem::new("Open config folder", true, None);
         let quit = MenuItem::new("Quit", true, None);
@@ -108,6 +110,7 @@ impl Tray {
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&pause)?;
         menu.append(&settings)?;
+        menu.append(&viewer)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&open_log)?;
         menu.append(&open_config)?;
@@ -127,6 +130,7 @@ impl Tray {
             intervals,
             pause,
             settings: settings.id().clone(),
+            viewer: viewer.id().clone(),
             open_log: open_log.id().clone(),
             open_config: open_config.id().clone(),
             quit: quit.id().clone(),
@@ -140,6 +144,8 @@ impl Tray {
                 ctl.request(GuiEvent::Quit);
             } else if ev.id == self.settings {
                 ctl.request(GuiEvent::OpenSettings);
+            } else if ev.id == self.viewer {
+                ctl.request(GuiEvent::OpenViewer);
             } else if ev.id == self.open_log {
                 open_log(ctl);
             } else if ev.id == self.open_config {
@@ -253,6 +259,9 @@ pub fn spawn(ctl: Ctl, stop: Arc<AtomicBool>) -> anyhow::Result<JoinHandle<()>> 
                 platform::pump();
                 tray.handle_events(&ctl);
                 tray.refresh(&ctl);
+                // Hand edits of the config file reach the shared config via the watcher;
+                // this applies their [viewer] part.
+                ctl.sync_viewer();
                 std::thread::sleep(POLL);
             }
             drop(tray);
