@@ -1,7 +1,7 @@
 //! The settings window: an egui form over a copy of the config (`Form`), plus a read-only
 //! status panel. Nothing is applied until Save.
 
-use super::{icon, interval_label, Ctl, GuiEvent, INTERVALS_MS};
+use super::{icon, interval_label, Ctl, GuiEvent, Outcome, Window, INTERVALS_MS};
 use crate::status::Status;
 use crossbeam_channel::Receiver;
 use eframe::egui;
@@ -49,6 +49,13 @@ pub struct Form {
     pub start_minimized: bool,
     pub show_splash: bool,
     pub autostart: bool,
+    /// `[viewer]`: listen for other senders, on this port (as typed), TCP too, show this PC,
+    /// open the viewer at launch.
+    pub viewer_enabled: bool,
+    pub viewer_port: String,
+    pub viewer_tcp: bool,
+    pub viewer_show_local: bool,
+    pub viewer_open_on_start: bool,
     /// The config the form was made from; carries fields the form does not edit (`id`).
     base: Config,
 }
@@ -79,6 +86,11 @@ impl std::fmt::Debug for Form {
             .field("start_minimized", &self.start_minimized)
             .field("show_splash", &self.show_splash)
             .field("autostart", &self.autostart)
+            .field("viewer_enabled", &self.viewer_enabled)
+            .field("viewer_port", &self.viewer_port)
+            .field("viewer_tcp", &self.viewer_tcp)
+            .field("viewer_show_local", &self.viewer_show_local)
+            .field("viewer_open_on_start", &self.viewer_open_on_start)
             .field("base", &self.base) // Config's Debug masks the secret too
             .finish()
     }
@@ -243,6 +255,11 @@ impl Form {
             start_minimized: c.gui.start_minimized,
             show_splash: c.gui.show_splash,
             autostart: c.gui.autostart,
+            viewer_enabled: c.viewer.enabled,
+            viewer_port: c.viewer.port.to_string(),
+            viewer_tcp: c.viewer.tcp,
+            viewer_show_local: c.viewer.show_local,
+            viewer_open_on_start: c.viewer.open_on_start,
             base: c.clone(),
         }
     }
@@ -305,6 +322,17 @@ impl Form {
         c.gui.start_minimized = self.start_minimized;
         c.gui.show_splash = self.show_splash;
         c.gui.autostart = self.autostart;
+        c.viewer.enabled = self.viewer_enabled;
+        match self.viewer_port.trim().parse::<u16>() {
+            Ok(p) if p > 0 => c.viewer.port = p,
+            _ => errs.push(format!(
+                "viewer port '{}' must be 1-65535",
+                self.viewer_port.trim()
+            )),
+        }
+        c.viewer.tcp = self.viewer_tcp;
+        c.viewer.show_local = self.viewer_show_local;
+        c.viewer.open_on_start = self.viewer_open_on_start;
         if errs.is_empty() {
             if let Err(e) = c.validate() {
                 errs.push(e.to_string());
@@ -352,16 +380,9 @@ impl Rate {
 // ---------------------------------------------------------------------------------------------
 // Window
 
-pub enum Outcome {
-    /// The user closed the window; keep running in the tray.
-    Closed,
-    /// Quit was requested (tray menu, or the daemon exited) while the window was open.
-    Quit,
-}
-
 /// Open the window and block until it is closed.
 pub fn show(ctl: &Ctl, events: &Receiver<GuiEvent>) -> anyhow::Result<Outcome> {
-    let quit = Rc::new(Cell::new(false));
+    let outcome = Rc::new(Cell::new(Outcome::Closed));
     let (rgba, width, height) = icon::rgba(64, false);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -379,24 +400,20 @@ pub fn show(ctl: &Ctl, events: &Receiver<GuiEvent>) -> anyhow::Result<Outcome> {
         run_and_return: true,
         ..Default::default()
     };
-    let app = SettingsApp::new(ctl.clone(), events.clone(), quit.clone());
+    let app = SettingsApp::new(ctl.clone(), events.clone(), outcome.clone());
     eframe::run_native(
         "rtm-sender",
         options,
         Box::new(move |_cc| Ok(Box::new(app))),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(if quit.get() {
-        Outcome::Quit
-    } else {
-        Outcome::Closed
-    })
+    Ok(outcome.get())
 }
 
 struct SettingsApp {
     ctl: Ctl,
     events: Receiver<GuiEvent>,
-    quit: Rc<Cell<bool>>,
+    outcome: Rc<Cell<Outcome>>,
     form: Form,
     show_secret: bool,
     /// GPUs detected when the window opened.
@@ -408,12 +425,12 @@ struct SettingsApp {
 }
 
 impl SettingsApp {
-    fn new(ctl: Ctl, events: Receiver<GuiEvent>, quit: Rc<Cell<bool>>) -> Self {
+    fn new(ctl: Ctl, events: Receiver<GuiEvent>, outcome: Rc<Cell<Outcome>>) -> Self {
         let form = Form::from_config_and_system(&ctl.cfg.read());
         Self {
             ctl,
             events,
-            quit,
+            outcome,
             form,
             show_secret: false,
             adapters: gpu_adapters::list_adapters(),
@@ -439,6 +456,17 @@ impl SettingsApp {
         }
     }
 
+    /// Switch to the viewer window, unless that would lose unsaved edits.
+    fn open_viewer(&mut self, ctx: &egui::Context) {
+        if self.form != Form::from_config_and_system(&self.ctl.cfg.read()) {
+            self.notice = Some("Unsaved changes: Save or Revert, then open the viewer.".into());
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            return;
+        }
+        self.outcome.set(Outcome::Open(Window::Viewer));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     fn revert(&mut self) {
         self.form = Form::from_config_and_system(&self.ctl.cfg.read());
         self.errors.clear();
@@ -451,8 +479,9 @@ impl eframe::App for SettingsApp {
         while let Ok(ev) = self.events.try_recv() {
             match ev {
                 GuiEvent::OpenSettings => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
+                GuiEvent::OpenViewer => self.open_viewer(ctx),
                 GuiEvent::Quit | GuiEvent::DaemonExited => {
-                    self.quit.set(true);
+                    self.outcome.set(Outcome::Quit);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -504,6 +533,13 @@ fn buttons(app: &mut SettingsApp, ui: &mut egui::Ui) {
         }
         if ui.button("Close").clicked() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if ui
+            .button("Viewer")
+            .on_hover_text("Open the viewer window")
+            .clicked()
+        {
+            app.open_viewer(ui.ctx());
         }
         let path = app.ctl.path.display().to_string();
         ui.add(egui::Label::new(egui::RichText::new(&path).weak()).truncate())
@@ -719,6 +755,35 @@ fn form_ui(ui: &mut egui::Ui, f: &mut Form, show_secret: &mut bool, adapters: &[
             .on_hover_text("A small note for 3 s pointing at the tray icon.");
     });
     ui.checkbox(&mut f.autostart, "Start at login");
+
+    ui.separator();
+    ui.heading("Viewer");
+    ui.weak("This PC can show other senders too (tray menu: Viewer…).");
+    ui.checkbox(&mut f.viewer_show_local, "Show this PC");
+    ui.checkbox(&mut f.viewer_enabled, "Listen for other PCs")
+        .on_hover_text("Receive packets like the phone app does. Other senders broadcasting on this LAN appear automatically.");
+    ui.add_enabled_ui(f.viewer_enabled, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Listen on port");
+            let ok = f.viewer_port.trim().parse::<u16>().is_ok_and(|p| p > 0);
+            ui.add(egui::TextEdit::singleline(&mut f.viewer_port).desired_width(70.0));
+            if !ok {
+                ui.colored_label(ui.visuals().error_fg_color, "1-65535");
+            }
+            ui.checkbox(&mut f.viewer_tcp, "TCP too");
+        });
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(
+                    "UDP (and TCP) on all interfaces. The shared secret above is required from other senders when set. A firewall may need to allow this port.",
+                )
+                .small()
+                .weak(),
+            )
+            .wrap(),
+        );
+    });
+    ui.checkbox(&mut f.viewer_open_on_start, "Open the viewer at launch");
     ui.add_space(8.0);
 }
 
@@ -860,6 +925,11 @@ mod tests {
         c.gui.start_minimized = false;
         c.gui.show_splash = false;
         c.gui.autostart = true;
+        c.viewer.enabled = true;
+        c.viewer.port = 48010;
+        c.viewer.tcp = false;
+        c.viewer.show_local = false;
+        c.viewer.open_on_start = true;
         c
     }
 
@@ -1042,6 +1112,21 @@ mod tests {
         );
         // Config values are unchanged.
         assert_eq!(GpuBackend::Pdh.as_str(), "pdh");
+    }
+
+    #[test]
+    fn viewer_fields() {
+        let mut f = Form::from_config(&custom());
+        assert!(f.viewer_enabled && !f.viewer_tcp && !f.viewer_show_local);
+        assert_eq!(f.viewer_port, "48010");
+        f.viewer_port = " 48020 ".into();
+        f.viewer_enabled = false;
+        let c = f.to_config().unwrap();
+        assert_eq!(c.viewer.port, 48020);
+        assert!(!c.viewer.enabled && c.viewer.open_on_start);
+        f.viewer_port = "0".into();
+        let errs = f.to_config().unwrap_err();
+        assert!(errs[0].starts_with("viewer port"), "{errs:?}");
     }
 
     #[test]

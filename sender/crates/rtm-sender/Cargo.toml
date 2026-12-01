@@ -15,13 +15,15 @@ path = "src/main.rs"
 [features]
 default = []
 # Tray icon + egui settings window. Linux needs libgtk-3-dev libayatana-appindicator3-dev libxdo-dev libxkbcommon-dev.
-gui = ["dep:tray-icon", "dep:eframe", "dep:image", "dep:gtk", "dep:windows-sys", "dep:winreg"]
+# Includes the built-in viewer window (rtm-viewer).
+gui = ["dep:tray-icon", "dep:eframe", "dep:image", "dep:gtk", "dep:windows-sys", "dep:winreg", "dep:rtm-viewer"]
 
 [dependencies]
 rtm-protocol = { path = "../rtm-protocol" }
 rtm-collect = { path = "../rtm-collect" }
 rtm-net = { path = "../rtm-net" }
 rtm-config = { path = "../rtm-config" }
+rtm-viewer = { path = "../rtm-viewer", optional = true, features = ["ui"] }
 anyhow.workspace = true
 clap.workspace = true
 tracing.workspace = true

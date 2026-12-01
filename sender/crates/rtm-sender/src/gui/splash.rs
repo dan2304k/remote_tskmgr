@@ -34,6 +34,8 @@ pub enum Outcome {
     Done,
     /// Settings… was chosen in the tray while the splash was up.
     OpenSettings,
+    /// Viewer… was chosen in the tray while the splash was up.
+    OpenViewer,
     /// Quit was chosen (or the daemon exited) while the splash was up.
     Quit,
 }
@@ -58,6 +60,7 @@ fn next_event(events: &Receiver<GuiEvent>, closing: bool) -> Option<Outcome> {
     }
     Some(match events.try_recv().ok()? {
         GuiEvent::OpenSettings => Outcome::OpenSettings,
+        GuiEvent::OpenViewer => Outcome::OpenViewer,
         GuiEvent::Quit | GuiEvent::DaemonExited => Outcome::Quit,
     })
 }
