@@ -93,7 +93,12 @@ jobs:
         run: |
           # checkout leaves a lightweight copy of the tag; fetch the annotated tag itself.
           git fetch --quiet --force origin "refs/tags/$TAG:refs/tags/$TAG"
-          git tag -l --format='%(contents:body)' "$TAG" > "$RUNNER_TEMP/notes.md"
+          # A lightweight tag has no message: %(contents:body) would give the commit's instead.
+          if [ "$(git cat-file -t "refs/tags/$TAG")" = tag ]; then
+            git tag -l --format='%(contents:body)' "$TAG" > "$RUNNER_TEMP/notes.md"
+          else
+            : > "$RUNNER_TEMP/notes.md"
+          fi
           if grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
             echo "generate=false" >> "$GITHUB_OUTPUT"
           else
