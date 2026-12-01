@@ -1,9 +1,11 @@
 //! `gui` feature: tray icon + egui settings window.
 //!
 //! Threads:
-//! * main thread: waits for tray requests and runs the eframe settings window on demand
-//!   (eframe keeps its winit event loop in a thread-local, so the window can be opened and
-//!   closed any number of times).
+//! * main thread: waits for tray requests and runs one eframe window at a time on demand, the
+//!   settings or the viewer (eframe keeps its winit event loop in a thread-local, so windows
+//!   can be opened and closed any number of times).
+//! * `rtm-view-*`: the built-in viewer's listener (`rtm_viewer::Service`), when
+//!   `[viewer] enabled`. This PC's own packets reach the viewer in-process from the daemon.
 //! * `rtm-daemon`: the unchanged daemon loop (`app::run_with_status`).
 //! * `rtm-tray`: owns the tray icon and pumps the platform event loop it needs (GTK on Linux,
 //!   Win32 messages on Windows).
@@ -18,6 +20,7 @@ pub mod icon;
 pub mod settings;
 pub mod splash;
 pub mod tray;
+pub mod viewer;
 
 use crate::app::Control;
 use crate::status::{SharedStatus, DAEMON_CRASHED};
@@ -28,6 +31,7 @@ use rtm_config::Config;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// The config as stored in the file (no CLI overrides). The GUI edits and saves this.
 pub type SharedConfig = Arc<RwLock<Config>>;
@@ -53,13 +57,43 @@ pub fn interval_label(ms: u64) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuiEvent {
     OpenSettings,
+    OpenViewer,
     Quit,
     /// The daemon loop returned (Ctrl-C, error) or panicked (then `Status::crashed` is set);
     /// the GUI must go too.
     DaemonExited,
 }
 
-/// Everything the tray and the settings window need. Cheap to clone, `Send`.
+/// The two windows the main thread can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Window {
+    Settings,
+    Viewer,
+}
+
+/// How a window ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The user closed the window; keep running in the tray.
+    Closed,
+    /// Quit was requested (tray menu, or the daemon exited) while the window was open.
+    Quit,
+    /// Close this window and open that one.
+    Open(Window),
+}
+
+/// What the viewer service should do for a config (the file's, no CLI overrides).
+pub fn viewer_settings(c: &Config) -> rtm_viewer::ViewerSettings {
+    rtm_viewer::ViewerSettings {
+        enabled: c.viewer.enabled,
+        port: c.viewer.port,
+        tcp: c.viewer.tcp,
+        show_local: c.viewer.show_local,
+        secret: c.network.shared_secret.clone(),
+    }
+}
+
+/// Everything the tray and the windows need. Cheap to clone, `Send`.
 #[derive(Clone)]
 pub struct Ctl {
     pub cfg: SharedConfig,
@@ -69,6 +103,8 @@ pub struct Ctl {
     events: Sender<GuiEvent>,
     effective: Effective,
     paused: Arc<AtomicBool>,
+    /// The built-in viewer (listener + host table).
+    pub viewer: Arc<rtm_viewer::Service>,
 }
 
 impl Ctl {
@@ -83,6 +119,7 @@ impl Ctl {
         new.save(&self.path)
             .with_context(|| format!("writing {}", self.path.display()))?;
         *self.cfg.write() = new;
+        self.sync_viewer();
         // The file watcher will also notice the write; that second reload diffs to nothing.
         let _ = self.control.send(Control::Reload(Box::new(effective)));
         tracing::info!(path = %self.path.display(), "settings saved");
@@ -95,6 +132,24 @@ impl Ctl {
             return Ok(());
         }
         c.general.interval_ms = ms;
+        c.gui.autostart = autostart::is_enabled(); // keep the registration as it is
+        self.save(c)
+    }
+
+    /// Bring the viewer listener in line with the shared config. Cheap when nothing changed;
+    /// the tray thread calls it every poll so hand edits of the file apply too.
+    pub fn sync_viewer(&self) {
+        let s = viewer_settings(&self.cfg.read());
+        self.viewer.apply(&s);
+    }
+
+    /// Turn on `[viewer] enabled` and save (the viewer window's "Listen for other PCs").
+    pub fn enable_viewer_listening(&self) -> anyhow::Result<()> {
+        let mut c = self.cfg.read().clone();
+        if c.viewer.enabled {
+            return Ok(());
+        }
+        c.viewer.enabled = true;
         c.gui.autostart = autostart::is_enabled(); // keep the registration as it is
         self.save(c)
     }
@@ -183,9 +238,27 @@ pub struct Launch {
 pub fn run(l: Launch) -> anyhow::Result<()> {
     let status = SharedStatus::default();
     let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
-    let gui_cfg = l.shared_cfg.read().gui.clone();
-    let start_window = !gui_cfg.start_minimized;
-    let show_splash = gui_cfg.start_minimized && gui_cfg.show_splash;
+    let (gui_cfg, view_cfg) = {
+        let c = l.shared_cfg.read();
+        (c.gui.clone(), c.viewer.clone())
+    };
+    let mut open = if view_cfg.open_on_start {
+        Some(Window::Viewer)
+    } else if !gui_cfg.start_minimized {
+        Some(Window::Settings)
+    } else {
+        None
+    };
+    let show_splash = open.is_none() && gui_cfg.show_splash;
+
+    let viewer = Arc::new(rtm_viewer::Service::default());
+    viewer.apply(&viewer_settings(&l.shared_cfg.read()));
+    let local: crate::app::LocalSink = {
+        let hub = viewer.hub().clone();
+        Arc::new(move |p| {
+            hub.lock().ingest_local(p, Instant::now());
+        })
+    };
 
     let daemon = {
         let (cfg, rx, status, ev_tx) = (l.cfg, l.control_rx, status.clone(), ev_tx.clone());
@@ -193,7 +266,7 @@ pub fn run(l: Launch) -> anyhow::Result<()> {
             .name("rtm-daemon".into())
             .spawn(move || {
                 guarded(status.clone(), ev_tx, || {
-                    crate::app::run_with_status(cfg, rx, Some(status))
+                    crate::app::run_with_hooks(cfg, rx, Some(status), Some(local))
                 })
             })
             .context("spawning daemon thread")?
@@ -212,6 +285,7 @@ pub fn run(l: Launch) -> anyhow::Result<()> {
         events: ev_tx,
         effective: l.effective,
         paused: Arc::default(),
+        viewer: viewer.clone(),
     };
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -223,34 +297,44 @@ pub fn run(l: Launch) -> anyhow::Result<()> {
         }
     };
 
-    let mut open = start_window;
     let mut window_ok = true;
     let mut run_loop = true;
     // The daemon and the tray are already running; the splash only occupies this thread.
     if show_splash {
         match splash::show(&ev_rx) {
             Ok(splash::Outcome::Done) => {}
-            Ok(splash::Outcome::OpenSettings) => open = true,
+            Ok(splash::Outcome::OpenSettings) => open = Some(Window::Settings),
+            Ok(splash::Outcome::OpenViewer) => open = Some(Window::Viewer),
             Ok(splash::Outcome::Quit) => run_loop = false,
             Err(e) => tracing::warn!("start-up splash unavailable: {e:#}"),
         }
     }
     if run_loop {
         loop {
-            if open && window_ok {
-                open = false;
-                match settings::show(&ctl, &ev_rx) {
-                    Ok(settings::Outcome::Closed) => continue,
-                    Ok(settings::Outcome::Quit) => break,
+            if let Some(w) = open.take().filter(|_| window_ok) {
+                let shown = match w {
+                    Window::Settings => settings::show(&ctl, &ev_rx),
+                    Window::Viewer => viewer::show(&ctl, &ev_rx),
+                };
+                match shown {
+                    Ok(Outcome::Closed) => continue,
+                    Ok(Outcome::Open(next)) => {
+                        open = Some(next);
+                        continue;
+                    }
+                    Ok(Outcome::Quit) => break,
                     Err(e) => {
-                        tracing::warn!("settings window unavailable: {e:#}");
+                        tracing::warn!("{w:?} window unavailable: {e:#}");
                         window_ok = false;
                     }
                 }
             }
             match ev_rx.recv() {
-                Ok(GuiEvent::OpenSettings) if window_ok => open = true,
-                Ok(GuiEvent::OpenSettings) => tracing::warn!("settings window unavailable"),
+                Ok(GuiEvent::OpenSettings) if window_ok => open = Some(Window::Settings),
+                Ok(GuiEvent::OpenViewer) if window_ok => open = Some(Window::Viewer),
+                Ok(GuiEvent::OpenSettings | GuiEvent::OpenViewer) => {
+                    tracing::warn!("windows unavailable")
+                }
                 Ok(GuiEvent::Quit) | Ok(GuiEvent::DaemonExited) | Err(_) => break,
             }
         }
@@ -259,6 +343,7 @@ pub fn run(l: Launch) -> anyhow::Result<()> {
     tracing::debug!("gui: shutting down");
     let _ = l.control_tx.send(Control::Shutdown);
     let res = join_daemon();
+    viewer.stop();
     stop.store(true, Ordering::SeqCst);
     if tray.join().is_err() {
         tracing::warn!("tray thread panicked");
@@ -319,6 +404,7 @@ mod tests {
                 Ok(c)
             }),
             paused: Arc::default(),
+            viewer: Arc::default(),
         };
         (ctl, rx)
     }
@@ -378,6 +464,39 @@ mod tests {
         assert_eq!(ctl.log_path(), dir.path().join("sender.log"));
         ctl.path = PathBuf::from("sender.toml");
         assert_eq!(ctl.config_dir(), PathBuf::from("."));
+    }
+
+    #[test]
+    fn viewer_follows_the_saved_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctl, _rx) = test_ctl(dir.path());
+        ctl.sync_viewer();
+        assert!(ctl.viewer.listen_status().is_none(), "off by default");
+        let mut c = ctl.cfg.read().clone();
+        c.viewer.port = 0; // invalid in a file, but lets the test bind an ephemeral port
+        *ctl.cfg.write() = c;
+        ctl.cfg.write().viewer.enabled = true;
+        ctl.sync_viewer();
+        assert!(ctl.viewer.listen_status().is_some());
+        ctl.cfg.write().viewer.show_local = false;
+        ctl.sync_viewer();
+        assert!(!ctl.viewer.hub().lock().show_local());
+        ctl.cfg.write().viewer.enabled = false;
+        ctl.sync_viewer();
+        assert!(ctl.viewer.listen_status().is_none());
+    }
+
+    #[test]
+    fn enable_viewer_listening_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctl, rx) = test_ctl(dir.path());
+        ctl.cfg.write().viewer.port = 48999;
+        ctl.enable_viewer_listening().unwrap();
+        assert!(Config::load(&ctl.path).unwrap().viewer.enabled);
+        assert!(matches!(rx.try_recv(), Ok(Control::Reload(_))));
+        ctl.enable_viewer_listening().unwrap();
+        assert!(rx.try_recv().is_err(), "already on: nothing saved");
+        ctl.viewer.stop();
     }
 
     #[test]

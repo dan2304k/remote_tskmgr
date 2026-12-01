@@ -22,6 +22,7 @@ pub struct Config {
     pub network: Network,
     pub metrics: Metrics,
     pub gui: Gui,
+    pub viewer: Viewer,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -79,6 +80,35 @@ pub struct Gui {
     pub autostart: bool,
     /// With `start_minimized`: show a short splash pointing at the tray icon on start.
     pub show_splash: bool,
+}
+
+/// The built-in viewer (GUI build only): listen for packets from other senders and show them,
+/// together with this PC's own, in the viewer window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Viewer {
+    /// Listen on `port` (UDP, and TCP when `tcp`) while the sender runs. Off: the viewer
+    /// window shows this PC only.
+    pub enabled: bool,
+    pub port: u16,
+    /// Also accept TCP connections (senders with `tcp_unicast` pointing here).
+    pub tcp: bool,
+    /// Show this PC's own card (fed in-process, no network needed).
+    pub show_local: bool,
+    /// Open the viewer window at launch instead of starting in the tray / settings window.
+    pub open_on_start: bool,
+}
+
+impl Default for Viewer {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 48000,
+            tcp: true,
+            show_local: true,
+            open_on_start: false,
+        }
+    }
 }
 
 impl Default for General {
@@ -252,6 +282,9 @@ impl Config {
         }
         if self.network.udp_port == 0 {
             errs.push("network.udp_port must not be 0".into());
+        }
+        if self.viewer.port == 0 {
+            errs.push("viewer.port must not be 0".into());
         }
         if let Err(e) = self.broadcast_interfaces() {
             errs.push(e);
@@ -798,6 +831,13 @@ disk_include = []                         # empty = all physical disks
 start_minimized = true     # tray only at launch; false = open the settings window
 autostart = false
 show_splash = true         # with start_minimized: briefly point at the tray icon on start
+
+[viewer]                   # GUI build only: this PC as a viewer too (tray menu -> Viewer)
+enabled = false            # listen for other senders' packets on `port` (UDP, and TCP if `tcp`)
+port = 48000
+tcp = true
+show_local = true          # show this PC's own card (no network needed)
+open_on_start = false      # open the viewer window at launch
 "#
     )
 }

@@ -6,6 +6,7 @@ members = [
   "crates/rtm-net",
   "crates/rtm-config",
   "crates/rtm-sender",
+  "crates/rtm-viewer",
 ]
 
 [workspace.package]

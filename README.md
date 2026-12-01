@@ -21,7 +21,8 @@ Turn a spare Android (or iOS) phone into a live task-manager side screen for sev
 
 * **`sender/`** Rust daemon for Linux and Windows (macOS compiles, GPU/autostart stubs). Samples
   CPU, GPU, memory and disk activity every 1 / 5 / 15 / 30 s and sends JSON packets by UDP broadcast
-  (default), UDP unicast and/or TCP unicast. Optional tray icon + settings window (`--features gui`).
+  (default), UDP unicast and/or TCP unicast. Optional tray icon + settings window (`--features gui`),
+  which also has a built-in **viewer window**: the PC shows itself and the other senders, like the phone does.
 * **`viewer/`** Flutter app for Android and iOS, portrait and landscape, phones and tablets. Listens on
   UDP and TCP port 48000, shows one card per host with gauges and sparklines. New metrics from a
   sender appear automatically; reorder, hide or restyle them in Settings.
@@ -75,6 +76,11 @@ Install on Windows: `dist\windows-x86_64\install.bat` (per-user, no admin) or `i
 or run `rtm-sender-setup.exe` (built from `packaging/windows/rtm-sender.iss` with Inno Setup). Linux: `packaging/README.md` has the
 systemd user unit. Or tick "Start at login" in the GUI settings on either OS (it shows the installer's registration too).
 
+**The PC as a viewer too** (tray build): tray menu → **Viewer…** shows this PC's own stats. Click
+"Listen for other PCs" (or tick it in Settings → Viewer) and every sender on the LAN appears there
+as well, exactly as on the phone: same port 48000 (UDP and TCP), same shared secret. Allow the port
+in the PC's firewall if other hosts do not show up.
+
 Only one sender runs per config file: a second copy exits with "already running" (exit code 3).
 The tray build also logs to `sender.log` next to `sender.toml` (tray menu → "Open log file"); on Windows
 a start-up error is shown in a message box.
@@ -118,7 +124,7 @@ prints what a listener hears.
 
 ```
 cd sender && cargo fmt --all --check && cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
-cd sender && cargo test -p rtm-sender --features gui && cargo clippy -p rtm-sender --all-targets --features gui -- -D warnings
+cd sender && cargo test -p rtm-sender -p rtm-viewer --features rtm-sender/gui,rtm-viewer/ui && cargo clippy -p rtm-sender -p rtm-viewer --all-targets --features rtm-sender/gui,rtm-viewer/ui -- -D warnings
 cd viewer && dart format --output=none --set-exit-if-changed lib test && flutter analyze && flutter test
 ```
 CI (`.github/workflows/ci.yml`) runs all of these on every branch push (Linux + Windows for the

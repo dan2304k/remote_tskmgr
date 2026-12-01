@@ -9,7 +9,7 @@ unicast). Wire format: `protocol/PROTOCOL.md`.
 | Feature | Default | What it adds |
 |---|---|---|
 | *(none)* | yes | Headless daemon. No system libraries needed. |
-| `gui` | no | Tray icon (`tray-icon`) and a settings window (`eframe`/`egui`, OpenGL via glow). |
+| `gui` | no | Tray icon (`tray-icon`), a settings window and a viewer window (`eframe`/`egui`, OpenGL via glow; the viewer is the `rtm-viewer` crate). |
 
 ```sh
 cargo build --release -p rtm-sender                  # headless, ~1.8 MB on Linux x86_64
@@ -130,6 +130,7 @@ Tray menu:
   first packet after resuming follows the last one sent. Pause is not saved: a restart always
   sends. The icon is greyed out while paused.
 * **Settings…** opens the settings window. On Windows a left click on the icon does the same.
+* **Viewer…** opens the viewer window (see [Viewer window](#viewer-window-gui)).
 * **Open log file** opens `sender.log` in the default app (its folder if there is no log
   yet); **Open config folder** opens the folder with `sender.toml`. Uses `explorer` (Windows),
   `open` (macOS) or `xdg-open` (Linux).
@@ -139,7 +140,8 @@ Settings window: General (host name, interval, hide device names in packets), Ne
 All / Default route / Named list, skip prefixes, UDP and TCP unicast targets, shared secret
 with Show), Metrics (enable and order every known metric, GPU backend, GPU adapter, other
 GPUs, disk include list),
-Startup (start minimized, show a splash on start, start at login).
+Startup (start minimized, show a splash on start, start at login), Viewer (show this PC, listen
+for other PCs, port, TCP too, open the viewer at launch).
 
 * **Unicast targets** accept `192.168.1.50`, `192.168.1.50:48001`, `[fe80::1]:48000`,
   `viewer.lan` or `viewer.lan:48001`. Without a port the UDP broadcast port (`udp_port`,
@@ -166,11 +168,58 @@ Startup (start minimized, show a splash on start, start at login).
 * **Revert** drops unsaved edits and reloads the saved settings.
 * **Close**, or the window's close button, hides the settings window; the sender keeps running
   in the tray.
+* **Viewer** switches to the viewer window. With unsaved edits it asks you to Save or Revert
+  first. One window is open at a time: Settings… / Viewer… in the tray switch between them.
 * The bottom panel is read-only: where packets go, last packet size and sequence number,
   packets per second, last send error, and the sender version.
 
 `gui.start_minimized = true` (the default) starts with only the tray icon. Set it to `false`
 to open the settings window at launch.
+
+## Viewer window (`gui`)
+
+The sender can be a viewer too: tray menu → **Viewer…** (or Settings → Viewer). It shows one
+card per host, like the phone app: every metric as a bar with its last 2 minutes drawn over it,
+the value, live / stale / offline state, and **Details** for the `detail` tables. Cards wrap
+into as many columns as the window is wide.
+
+* **This PC** is always first. Its packets go to the viewer in-process, straight from the
+  daemon loop, so it works with no network, with every target turned off, and with broadcast
+  blocked. Paused sending makes it go stale like any other host. Untick Settings → Viewer →
+  "Show this PC" to hide it.
+* **Other PCs** appear once listening is on: "Listen for other PCs" in the window or in
+  Settings, or `[viewer] enabled = true`. The viewer then binds port 48000 (`viewer.port`) on
+  all interfaces, UDP and, unless `viewer.tcp = false`, TCP, the same as the phone. Senders
+  broadcasting on the LAN appear within one interval; senders elsewhere can add this PC to
+  their `udp_unicast` / `tcp_unicast`. Our own broadcast coming back is ignored. A firewall
+  (Windows Defender Firewall asks the first time; ufw on Linux) may need to allow the port.
+  Off by default, because it opens a listening port.
+* **Shared secret**: `network.shared_secret` is also what the viewer requires. With a secret
+  set, packets from other senders must be signed with it, within 5 minutes of this PC's
+  clock, and not replayed (the same rules as the phone, PROTOCOL.md "Auth").
+* Everything received is untrusted and checked against PROTOCOL.md "Viewer limits" (8 KiB
+  packets, 32 metrics, 64 hosts, 32 TCP connections and 4 per IP, string lengths, nesting
+  depth; control and bidi characters stripped). Rejected packets are counted under the
+  header with the last reason.
+* The listener and the host table run as long as the sender does, so closing the window loses
+  nothing. Changes saved in Settings, or made in the file by hand, apply within a moment (the
+  listener restarts only when the port or TCP setting changes).
+* "TCP: port in use" in the header means another program already listens on that TCP port.
+  The UDP port can be shared with other listeners that allow it (`tools/udp-listen.py` and
+  this viewer both hear the broadcasts).
+* `viewer.open_on_start = true` opens the viewer window at launch, instead of the tray only or
+  the settings window: a PC used as a dashboard.
+
+```toml
+[viewer]
+enabled = false        # listen for other senders (UDP, and TCP if `tcp`)
+port = 48000
+tcp = true
+show_local = true      # this PC's own card
+open_on_start = false
+```
+
+The headless build has no viewer; `[viewer]` is ignored there.
 
 ### Start-up splash
 
@@ -285,6 +334,12 @@ them. The viewer shows each as its own gauge.
   queries in a row give an empty value.
 * **AMD on Linux (`amdgpu`):** `gpu_busy_percent` of the chosen card, which includes compute.
   `detail.adapters` gives every card's `busy`, `vram_used_mb` and `vram_total_mb`.
+* **Linux hybrid laptops (`amdgpu` and `nvml`):** a discrete GPU that powers down when idle
+  is not read while its `power/runtime_status` in sysfs says `suspended`, because reading
+  it would wake it. It reports 0 with `detail.state = "asleep"`. Once such a GPU has been
+  read idle it is left alone for 10 s, so that polling does not keep it awake; load that
+  starts in that window shows up to 10 s late. A GPU that never suspends (a desktop card,
+  or one driving a display) is read every tick.
 * **NVIDIA (`nvml`):** the device that matches the chosen adapter. On hybrid laptops the
   dGPU sleeps at idle and cannot be read. It then reports 0 with `detail.state = "asleep"`
   and keeps retrying, instead of being dropped for the integrated GPU. Asking a sleeping
@@ -309,6 +364,7 @@ adapter if the target is not one of its own.
 ```sh
 cargo test -p rtm-sender                  # headless
 cargo test -p rtm-sender --features gui   # also runs the GUI model tests; needs no display
+cargo test -p rtm-viewer                  # viewer intake, registry, UDP/TCP listener (loopback)
 ```
 
 The tray icons in `assets/` are generated by `gui::icon::render`. After changing the drawing,

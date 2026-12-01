@@ -2929,6 +2929,7 @@ dependencies = [
  "rtm-config",
  "rtm-net",
  "rtm-protocol",
+ "rtm-viewer",
  "tempfile",
  "tracing",
  "tracing-subscriber",
@@ -2936,6 +2937,18 @@ dependencies = [
  "windows-sys 0.61.2",
  "winreg",
  "winresource",
+]
+
+[[package]]
+name = "rtm-viewer"
+version = "1.0.3"
+dependencies = [
+ "egui",
+ "parking_lot",
+ "rtm-protocol",
+ "serde_json",
+ "socket2",
+ "tracing",
 ]
 
 [[package]]

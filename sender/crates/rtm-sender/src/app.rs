@@ -15,6 +15,10 @@ const SENDER_RETRY: Duration = Duration::from_secs(10);
 /// `--once` takes two samples this far apart so rate metrics are meaningful.
 pub const ONCE_GAP: Duration = Duration::from_millis(200);
 
+/// Receives every packet this PC builds (the `gui` feature's viewer shows it as "this PC").
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub type LocalSink = std::sync::Arc<dyn Fn(&Packet) + Send + Sync>;
+
 pub enum Control {
     Shutdown,
     /// Already merged with CLI overrides and validated.
@@ -412,6 +416,7 @@ struct State {
     last_error: Option<String>,
     sent: u64,
     status: Option<SharedStatus>,
+    local: Option<LocalSink>,
     /// When a slow sample was last logged.
     slow_logged: Option<Instant>,
 }
@@ -441,6 +446,7 @@ impl State {
             last_error: None,
             sent: 0,
             status: None,
+            local: None,
             slow_logged: None,
         })
     }
@@ -534,6 +540,9 @@ impl State {
         }
         let packet = build_packet(&self.meta, self.seq, self.ts.next(), metrics);
         self.seq += 1;
+        if let Some(local) = &self.local {
+            local(&packet);
+        }
 
         if self.sender.is_none()
             && !self.targets.is_empty()
@@ -588,8 +597,20 @@ pub fn run_with_status(
     control: Receiver<Control>,
     status: Option<SharedStatus>,
 ) -> anyhow::Result<()> {
+    run_with_hooks(cfg, control, status, None)
+}
+
+/// `run_with_status`, also handing every packet built to `local` (before it is sent, and
+/// whether or not sending works).
+pub fn run_with_hooks(
+    cfg: Config,
+    control: Receiver<Control>,
+    status: Option<SharedStatus>,
+    local: Option<LocalSink>,
+) -> anyhow::Result<()> {
     let mut st = State::new(cfg)?;
     st.status = status;
+    st.local = local;
     st.publish();
     let mut interval = interval_of(&st.cfg);
     let mut anchor = Instant::now();
@@ -1059,6 +1080,28 @@ mod tests {
         good.network.udp_port = 48123;
         st.apply(good.clone());
         assert_eq!(st.cfg.network, good.network);
+    }
+
+    #[test]
+    fn local_sink_gets_every_packet_even_with_no_targets() {
+        let mut cfg = quiet_cfg();
+        cfg.general.interval_ms = 100;
+        let got: std::sync::Arc<parking_lot::Mutex<Vec<u64>>> = Default::default();
+        let sink: LocalSink = {
+            let got = got.clone();
+            std::sync::Arc::new(move |p: &Packet| got.lock().push(p.seq))
+        };
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let h = std::thread::spawn(move || run_with_hooks(cfg, rx, None, Some(sink)));
+        let end = Instant::now() + Duration::from_secs(5);
+        while got.lock().len() < 3 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        tx.send(Control::Shutdown).unwrap();
+        h.join().unwrap().unwrap();
+        let seqs = got.lock().clone();
+        assert!(seqs.len() >= 3, "{seqs:?}");
+        assert_eq!(&seqs[..3], [0, 1, 2]);
     }
 
     #[test]

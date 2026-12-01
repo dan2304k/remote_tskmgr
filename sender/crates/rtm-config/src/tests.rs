@@ -634,3 +634,25 @@ fn privacy_defaults_off_and_parses() {
     assert!(c.general.privacy);
     assert!(default_template("x").contains("privacy = false"));
 }
+
+#[test]
+fn viewer_section_defaults_and_validation() {
+    let v = Viewer::default();
+    assert!(!v.enabled && v.tcp && v.show_local && !v.open_on_start);
+    assert_eq!(v.port, 48000);
+    // Old files without [viewer] get the defaults.
+    let c = Config::from_toml("[general]\ninterval_ms = 5000\n").unwrap();
+    assert_eq!(c.viewer, Viewer::default());
+    let c = Config::from_toml("[viewer]\nenabled = true\nport = 48001\ntcp = false\n").unwrap();
+    assert!(c.viewer.enabled && !c.viewer.tcp);
+    assert_eq!(c.viewer.port, 48001);
+    assert_eq!(Config::from_toml(&c.to_toml_string().unwrap()).unwrap(), c);
+    let mut bad = c;
+    bad.viewer.port = 0;
+    assert!(bad
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("viewer.port"));
+    assert!(default_template("x").contains("[viewer]"));
+}

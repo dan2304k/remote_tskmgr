@@ -1,0 +1,20 @@
+[package]
+name = "rtm-viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RTM viewer core for the desktop: packet intake, host registry, UDP/TCP listener, egui dashboard"
+
+[features]
+default = []
+# The egui dashboard widget (`ui` module). The core (intake, registry, listener) needs no GUI.
+ui = ["dep:egui"]
+
+[dependencies]
+rtm-protocol = { path = "../rtm-protocol" }
+serde_json.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+socket2.workspace = true
+# Same version as eframe in rtm-sender (eframe 0.37 re-exports egui 0.37).
+egui = { version = "0.37", optional = true, default-features = false }
