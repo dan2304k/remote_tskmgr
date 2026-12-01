@@ -114,7 +114,8 @@ void main() {
   testWidgets('landscape: a card with 5+ items gets a full-width row', (
     tester,
   ) async {
-    setScreen(tester, 780, 360);
+    // Tall enough for three rows; still 2 columns.
+    setScreen(tester, 1000, 900);
     final h = UiHarness(
       hosts: [
         makeHost('a', 'alpha'),
