@@ -203,11 +203,11 @@ void main() {
   });
 
   test('gridRows keeps order and gives wide ids their own row', () {
-    expect(gridRows(['a', 'b', 'c'], 2, {}), [['a', 'b'], ['c']]);
-    expect(gridRows(['a', 'b', 'c'], 2, {'b'}), [['a'], ['b'], ['c']]);
-    final four = gridRows(['a', 'b', 'c', 'd'], 2, {'a'});
-    expect(four, [['a'], ['b', 'c'], ['d']]);
-    expect(gridRows(['a', 'b'], 1, {'a', 'b'}), [['a'], ['b']]);
+    String flat(List<List<String>> g) => g.map((r) => r.join()).join('|');
+    expect(flat(gridRows(['a', 'b', 'c'], 2, {})), 'ab|c');
+    expect(flat(gridRows(['a', 'b', 'c'], 2, {'b'})), 'a|b|c');
+    expect(flat(gridRows(['a', 'b', 'c', 'd'], 2, {'a'})), 'a|bc|d');
+    expect(flat(gridRows(['a', 'b'], 1, {'a', 'b'})), 'a|b');
   });
 
   test('tablet columns scale with width', () {
