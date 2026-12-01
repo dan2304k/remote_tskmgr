@@ -137,7 +137,8 @@ Tray menu:
 
 Settings window: General (host name, interval, hide device names in packets), Network (broadcast on/off and port, interfaces
 All / Default route / Named list, skip prefixes, UDP and TCP unicast targets, shared secret
-with Show), Metrics (enable and order every known metric, GPU backend, disk include list),
+with Show), Metrics (enable and order every known metric, GPU backend, GPU adapter, other
+GPUs, disk include list),
 Startup (start minimized, show a splash on start, start at login).
 
 * **Unicast targets** accept `192.168.1.50`, `192.168.1.50:48001`, `[fe80::1]:48000`,
@@ -243,10 +244,35 @@ gpu_adapter = "auto"     # or "#1", or part of the adapter name such as "R9700"
   comes from `device/mem_info_vram_total`.
 
 To see what was detected and chosen, run `rtm-sender --once` and look at `metrics.gpu.detail`:
-`name` and `adapter_index` give the reported adapter. `adapters` maps `"#N"` to `name`,
-`vram_total_mb`, the per-adapter load and `chosen: true|false`. On Windows it also shows
-`adapter` (the LUID) and `selected_by` (`gpu_adapter`, `largest_vram`, or a fallback
-heuristic).
+`name` and `adapter_index` give the reported adapter. When it is the only GPU reported,
+`adapters` maps `"#N"` to `name`, `vram_total_mb`, the per-adapter load and
+`chosen: true|false`. On Windows it also shows `adapter` (the LUID) and `selected_by`
+(`gpu_adapter`, `largest_vram`, or a fallback heuristic).
+
+### More than one GPU: `metrics.gpu_extra`
+
+```toml
+[metrics]
+gpu_extra = "discrete"   # or "all" (integrated GPUs too), or "none"
+```
+
+`gpu` is the primary GPU chosen by `gpu_adapter`. The other GPUs are sent as their own
+metrics, `gpu2`, `gpu3`, ... (labels `GPU2`, `GPU3`), in detected-list order, at most 7 of
+them. The viewer shows each as its own gauge.
+
+* `discrete` (default) adds every other discrete GPU, so a hybrid laptop still reports only its
+  dGPU and a desktop with two cards reports both. `all` adds integrated GPUs too. `none`
+  reports only the primary GPU, as earlier versions did.
+* Each extra GPU is pinned to its adapter: a backend that cannot read exactly that adapter
+  declines it, and a GPU nothing can read is logged and left out (the numbering stays
+  without gaps). No GPU is ever reported twice.
+* Extras need `gpu_backend = "auto"` or `"pdh"`. A forced vendor backend (`nvml`, `amdgpu`,
+  `intel`) reports one GPU.
+* With extras, `gpu` leaves out `detail.adapters` and the extras leave out `adapter` and
+  `selected_by`: each GPU's load and VRAM are in its own metric, and the packet has to stay
+  under 1400 bytes. If it is still too large, nested lists such as `engines` go first.
+* Settings → Metrics → **Other GPUs** sets it and shows which GPU each `GPUn` will be.
+* With `general.privacy`, the extras' names become `GPU #N` like the primary's.
 
 ### What the percentage means
 

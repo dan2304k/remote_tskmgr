@@ -16,6 +16,8 @@ file in `examples/`. Change this file first, then the code.
 * A sender emits a **full packet every interval**. No deltas, no sessions, no handshake.
   A viewer may join at any time; a lost datagram costs one sample and nothing else.
 * Keep packets under 1200 bytes. Senders warn above 1400 bytes (UDP fragmentation risk).
+  The reference sender then leaves out nested `detail` values (objects and lists), largest
+  first, and only after those whole `detail` objects, until the packet fits.
 * A viewer must tolerate unknown fields anywhere and unknown metric keys.
 
 ### Viewer limits
@@ -102,6 +104,7 @@ different OSes line up on the viewer. Everything else is still allowed.
 |---|---|---|---|---|
 | `cpu` | `CPU` | `%` | total utilisation 0–100 | `cores: [number]` (per logical core, at most 16), or instead for more cores `cores_n` (count), `cores_max`, `cores_min`, `cores_top: [[index, pct], ...]` (busiest few, busiest first); `freq_mhz`, `temp_c`, `load1` |
 | `gpu` | `GPU` | `%` | utilisation 0–100, null if unknown | `name`, `vram_used_mb`, `vram_total_mb`, `temp_c`, `freq_mhz`, `backend`, `approx: true` when the value is a proxy |
+| `gpu2`, `gpu3`, … | `GPU2`, `GPU3`, … | `%` | a further GPU on a multi-GPU host, same as `gpu` | as `gpu`. `gpu` is the host's primary GPU; the others are numbered from 2 with no gaps, and no GPU appears twice |
 | `mem` | `MEM` | `%` | used / total × 100 | `used_mb`, `total_mb`, `swap_used_mb`, `swap_total_mb` |
 | `disk` | `DISK` | `MB/s` | read + write, `max` null | `read_mbps`, `write_mbps`, `disks: {name: {read_mbps, write_mbps}}` |
 | `net` | `NET` | `MB/s` | rx + tx, `max` null | `rx_mbps`, `tx_mbps` |

@@ -15,8 +15,17 @@ fn cfg(ids: &[&str]) -> CollectorConfig {
     }
 }
 
-fn expected_label_unit(id: &str) -> (&'static str, &'static str) {
-    match id {
+/// `gpu2`, `gpu3`, ...: the other GPUs (`gpu_extra`).
+fn extra_gpu(id: &str) -> Option<&str> {
+    id.strip_prefix("gpu")
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn expected_label_unit(id: &str) -> (String, &'static str) {
+    if let Some(n) = extra_gpu(id) {
+        return (format!("GPU{n}"), "%");
+    }
+    let (label, unit) = match id {
         "cpu" => ("CPU", "%"),
         "gpu" => ("GPU", "%"),
         "mem" => ("MEM", "%"),
@@ -25,8 +34,9 @@ fn expected_label_unit(id: &str) -> (&'static str, &'static str) {
         "temp" => ("TEMP", "°C"),
         "load" => ("LOAD", ""),
         "uptime" => ("UP", "s"),
-        _ => unreachable!(),
-    }
+        _ => unreachable!("unexpected metric {id}"),
+    };
+    (label.to_string(), unit)
 }
 
 fn check(id: &str, m: &Metric) {
@@ -47,6 +57,7 @@ fn check(id: &str, m: &Metric) {
     match id {
         "disk" | "net" | "uptime" => assert_eq!(m.max, None, "{id} max must be auto"),
         "cpu" | "gpu" | "mem" | "temp" => assert_eq!(m.max, Some(100.0), "{id} max"),
+        _ if extra_gpu(id).is_some() => assert_eq!(m.max, Some(100.0), "{id} max"),
         _ => {}
     }
     // Every metric must serialise.
@@ -89,6 +100,44 @@ fn gpu_metric_has_backend_when_present() {
     assert_eq!(k, "gpu");
     check(k, m);
     assert!(m.detail.as_ref().unwrap().contains_key("backend"));
+}
+
+#[test]
+fn every_gpu_is_reported_once() {
+    let mut c = cfg(&["gpu", "mem"]);
+    c.gpu_extra = rtm_collect::GpuExtra::All;
+    let mut c = Collectors::new(&c);
+    let ids: Vec<String> = c.ids().iter().map(|s| s.to_string()).collect();
+    let gpus: Vec<&String> = ids.iter().filter(|i| *i != "mem").collect();
+    // The primary first, the others numbered from 2 right after it.
+    for (n, id) in gpus.iter().enumerate() {
+        let want = if n == 0 {
+            "gpu".to_string()
+        } else {
+            format!("gpu{}", n + 1)
+        };
+        assert_eq!(**id, want, "{ids:?}");
+    }
+    assert_eq!(ids.last().map(String::as_str), Some("mem"), "{ids:?}");
+    let s = c.sample_all(Duration::from_secs(1));
+    let mut seen = Vec::new();
+    for (k, m) in s.iter().filter(|(k, _)| k != "mem") {
+        check(k, m);
+        let d = m.detail.as_ref().unwrap();
+        // The detected list rides on `gpu` only, and only when it is the one GPU reported.
+        if k != "gpu" {
+            assert!(!d.contains_key("adapters"), "{k}: adapters only on gpu");
+        }
+        if let Some(i) = d.get("adapter_index").and_then(|v| v.as_u64()) {
+            assert!(!seen.contains(&i), "{k}: adapter #{i} reported twice");
+            seen.push(i);
+        }
+        eprintln!(
+            "{k}: {:?} {}",
+            m.v,
+            d.get("name").map_or("?".into(), |n| n.to_string())
+        );
+    }
 }
 
 #[test]

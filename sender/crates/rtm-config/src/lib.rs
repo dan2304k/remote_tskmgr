@@ -12,6 +12,8 @@ pub const MIN_INTERVAL_MS: u64 = 100;
 pub const MAX_INTERVAL_MS: u64 = 3_600_000;
 /// Accepted values of `metrics.gpu_backend`.
 pub const GPU_BACKENDS: &[&str] = &["auto", "nvml", "amdgpu", "intel", "pdh", "none"];
+/// Accepted values of `metrics.gpu_extra`.
+pub const GPU_EXTRAS: &[&str] = &["discrete", "all", "none"];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -64,6 +66,9 @@ pub struct Metrics {
     /// Which GPU to report: "auto" (most dedicated VRAM), "#N" (detected index), or a
     /// case-insensitive part of the adapter name, e.g. "R9700".
     pub gpu_adapter: String,
+    /// Other GPUs reported as `gpu2`, `gpu3`, ...: "discrete" (every other discrete GPU),
+    /// "all" (integrated ones too) or "none". Needs gpu_backend auto or pdh.
+    pub gpu_extra: String,
     pub disk_include: Vec<String>,
 }
 
@@ -133,6 +138,7 @@ impl Default for Metrics {
                 .collect(),
             gpu_backend: "auto".into(),
             gpu_adapter: "auto".into(),
+            gpu_extra: "discrete".into(),
             disk_include: vec![],
         }
     }
@@ -267,6 +273,18 @@ impl Config {
                 GPU_BACKENDS.join("|")
             ));
         }
+        if self
+            .metrics
+            .gpu_extra
+            .parse::<rtm_collect::GpuExtra>()
+            .is_err()
+        {
+            errs.push(format!(
+                "metrics.gpu_extra = '{}' (expected one of {})",
+                self.metrics.gpu_extra,
+                GPU_EXTRAS.join("|")
+            ));
+        }
         for k in &self.metrics.enabled {
             if k.trim().is_empty() {
                 errs.push("metrics.enabled contains an empty key".into());
@@ -322,6 +340,7 @@ impl Config {
                 .collect(),
             gpu_backend: self.metrics.gpu_backend.parse().unwrap_or_default(),
             gpu_adapter: self.metrics.gpu_adapter.trim().to_string(),
+            gpu_extra: self.metrics.gpu_extra.parse().unwrap_or_default(),
             disk_include: self.metrics.disk_include.clone(),
             net_skip_prefixes: self.network.skip_interface_prefixes.clone(),
         }
@@ -772,6 +791,7 @@ shared_secret = ""                # empty = no auth field
 enabled = ["cpu", "gpu", "mem", "disk"]   # order is the display order hint; extras: net, temp, load, uptime
 gpu_backend = "auto"                      # auto | nvml | amdgpu | intel | pdh | none
 gpu_adapter = "auto"                      # auto (most VRAM) | an index like #1 | part of the name, e.g. R9700
+gpu_extra = "discrete"                    # other GPUs, sent as gpu2, gpu3..: discrete | all (iGPUs too) | none
 disk_include = []                         # empty = all physical disks
 
 [gui]

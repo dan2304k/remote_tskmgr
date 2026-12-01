@@ -220,6 +220,22 @@ pub fn auto_choice(list: &[Adapter]) -> Option<&Adapter> {
         .max_by(|a, b| rank(a).cmp(&rank(b)).then(b.index.cmp(&a.index)))
 }
 
+/// The GPUs reported besides `primary` (as `gpu2`, `gpu3`, ...), in list order: none, every
+/// other discrete one, or every other one; at most [`super::MAX_EXTRA_GPUS`].
+pub fn extras(list: &[Adapter], primary: Option<&Adapter>, mode: crate::GpuExtra) -> Vec<Adapter> {
+    use crate::GpuExtra;
+    list.iter()
+        .filter(|a| primary.is_none_or(|p| p.index != a.index))
+        .filter(|a| match mode {
+            GpuExtra::None => false,
+            GpuExtra::Discrete => !a.integrated,
+            GpuExtra::All => true,
+        })
+        .take(super::MAX_EXTRA_GPUS)
+        .cloned()
+        .collect()
+}
+
 /// The adapter to report and whether the user pinned it. A pin that matches nothing is
 /// logged and treated as auto.
 pub fn resolve(list: &[Adapter], pin: &str) -> (Option<Adapter>, bool) {
@@ -347,6 +363,42 @@ pub(crate) mod tests {
 
     fn two_amd_cards(r: &std::path::Path) {
         two_amd_cards_for_tests(r)
+    }
+
+    #[test]
+    fn extras_are_the_other_gpus_in_list_order() {
+        use crate::GpuExtra;
+        // strange: R9700 + RTX 5070 Ti, plus an iGPU for the filter.
+        let list = [
+            fake(0, "AMD Radeon(TM) Graphics", "a", 0x1002, 512),
+            fake(1, "AMD Radeon AI PRO R9700", "b", 0x1002, 32768),
+            fake(2, "NVIDIA GeForce RTX 5070 Ti", "c", 0x10de, 16384),
+        ];
+        let (primary, _) = resolve(&list, "auto");
+        assert_eq!(primary.as_ref().unwrap().index, 1);
+        let idx = |mode| -> Vec<usize> {
+            extras(&list, primary.as_ref(), mode)
+                .iter()
+                .map(|a| a.index)
+                .collect()
+        };
+        assert_eq!(idx(GpuExtra::Discrete), [2]);
+        assert_eq!(idx(GpuExtra::All), [0, 2]);
+        assert!(idx(GpuExtra::None).is_empty());
+        // Pinned to the iGPU: both discrete cards are extras.
+        let ig = resolve(&list, "#0").0;
+        let d: Vec<usize> = extras(&list, ig.as_ref(), GpuExtra::Discrete)
+            .iter()
+            .map(|a| a.index)
+            .collect();
+        assert_eq!(d, [1, 2]);
+        // Capped.
+        let many: Vec<Adapter> = (0..20)
+            .map(|i| fake(i, "NVIDIA RTX A2000", &i.to_string(), 0x10de, 8192))
+            .collect();
+        let e = extras(&many, many.first(), GpuExtra::Discrete);
+        assert_eq!(e.len(), crate::gpu::MAX_EXTRA_GPUS);
+        assert_eq!(e[0].index, 1);
     }
 
     #[test]

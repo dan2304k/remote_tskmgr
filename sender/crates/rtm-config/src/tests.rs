@@ -355,6 +355,24 @@ fn gpu_adapter_defaults_to_auto_and_round_trips() {
 }
 
 #[test]
+fn gpu_extra_defaults_to_discrete_and_is_validated() {
+    use rtm_collect::GpuExtra;
+    assert_eq!(Metrics::default().gpu_extra, "discrete");
+    assert_eq!(
+        Config::default().to_collector_config().gpu_extra,
+        GpuExtra::Discrete
+    );
+    // Configs written before gpu_extra existed get the default.
+    let old = Config::from_toml("[metrics]\ngpu_adapter = \"auto\"\n").unwrap();
+    assert_eq!(old.metrics.gpu_extra, "discrete");
+    let c = Config::from_toml("[metrics]\ngpu_extra = \" All \"\n").unwrap();
+    c.validate().unwrap();
+    assert_eq!(c.to_collector_config().gpu_extra, GpuExtra::All);
+    assert!(invalid(|c| c.metrics.gpu_extra = "both".into()).contains("gpu_extra"));
+    assert!(default_template("x").contains("gpu_extra = \"discrete\""));
+}
+
+#[test]
 fn show_splash_defaults_on() {
     assert!(Gui::default().show_splash);
     let c = Config::from_toml("[gui]\nstart_minimized = true\n").unwrap();

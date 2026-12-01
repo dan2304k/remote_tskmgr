@@ -18,9 +18,19 @@
 //!   the backend has produced any value (no flip-flopping between backends).
 //!
 //! Explicitly chosen backends never switch. If nothing initialises the metric is omitted.
+//!
+//! Several GPUs: `gpu` is the primary one (`gpu_adapter`). With `gpu_extra` (default
+//! `discrete`), every other adapter it selects gets its own collector, reported as `gpu2`,
+//! `gpu3`, ... in adapter-list order, each pinned to its adapter (`Ctx::exact`: a backend that
+//! cannot serve exactly that adapter declines, so no GPU is ever reported twice). Extras need
+//! `gpu_backend` `auto` or `pdh`; the vendor backends, when forced, serve their own default
+//! device. `detail.adapters` (every adapter with its load) is sent only when one GPU is
+//! reported: with extras, each GPU's figures are in its own metric and the packet must stay
+//! under 1400 bytes. Extras also leave out `adapter` (the LUID) and `selected_by`. Only the
+//! primary feeds the settings window's "reporting now".
 
 use crate::Collector;
-use crate::GpuBackend;
+use crate::{GpuBackend, GpuExtra};
 use rtm_protocol::Metric;
 use serde_json::{Map, Value};
 use std::collections::VecDeque;
@@ -44,6 +54,9 @@ pub(crate) mod sysfs;
 pub const MAX_MISSES: u32 = 5;
 /// How long the last good value is repeated over null reads.
 pub const HOLD: Duration = Duration::from_secs(3);
+/// Most GPUs reported besides the primary (`gpu2` ..= `gpu8`): packet size, and the protocol
+/// allows 32 metrics per packet.
+pub const MAX_EXTRA_GPUS: usize = 7;
 
 /// One GPU backend after successful initialisation.
 pub(crate) trait GpuSource: Send {
@@ -74,6 +87,9 @@ pub(crate) struct Ctx {
     /// Auto: a backend that cannot serve `target` declines, so the next one gets it.
     /// Explicit backend: it serves its own default instead.
     pub strict: bool,
+    /// Serve `target` and nothing else: no backend falls back to another adapter (used for
+    /// `gpu2`.., which would otherwise duplicate another metric).
+    pub exact: bool,
 }
 
 impl Ctx {
@@ -87,6 +103,13 @@ impl Ctx {
 type Probe = fn(&Ctx) -> Option<Box<dyn GpuSource>>;
 
 pub struct GpuCollector {
+    /// Metric key and label: `gpu`/`GPU` for the primary, `gpu2`/`GPU2` ...
+    key: String,
+    label: String,
+    /// The `gpu` metric (the others are extras).
+    primary: bool,
+    /// Send `detail.adapters`: the primary, when it is the only GPU reported.
+    with_adapters: bool,
     src: Box<dyn GpuSource>,
     /// Auto only: the reserve, used at most once (cleared after a switch).
     rest: VecDeque<Probe>,
@@ -100,12 +123,21 @@ pub struct GpuCollector {
 }
 
 impl GpuCollector {
-    /// Initialise the requested backend (or the first working one for `Auto`).
-    /// `None` when no backend is usable or `GpuBackend::None` was requested.
+    /// Initialise the requested backend (or the first working one for `Auto`) for the primary
+    /// GPU only. `None` when no backend is usable or `GpuBackend::None` was requested.
     /// `adapter` is `metrics.gpu_adapter` (`auto`, `#N`, or part of a name).
     pub fn new(backend: GpuBackend, adapter: &str) -> Option<Self> {
+        Self::new_set(backend, adapter, GpuExtra::None)
+            .into_iter()
+            .next()
+    }
+
+    /// The primary GPU (`gpu`) first, then one collector per extra GPU (`gpu2`, `gpu3`, ...).
+    /// Empty when the primary cannot be served; an extra no backend can serve is left out (and
+    /// the keys stay contiguous).
+    pub fn new_set(backend: GpuBackend, adapter: &str, extra: GpuExtra) -> Vec<Self> {
         if backend == GpuBackend::None {
-            return None;
+            return Vec::new();
         }
         let list = adapters::list_adapters();
         let (target, pinned) = adapters::resolve(&list, adapter);
@@ -115,14 +147,61 @@ impl GpuCollector {
             pinned,
             "gpu adapters"
         );
-        let verify = backend == GpuBackend::Auto;
         let ctx = Ctx {
-            list,
-            target,
+            list: list.clone(),
+            target: target.clone(),
             pinned,
             pin: adapter.to_string(),
-            strict: verify,
+            strict: backend == GpuBackend::Auto,
+            exact: false,
         };
+        let Some(primary) = Self::build(backend, ctx, 1) else {
+            return Vec::new();
+        };
+        tracing::info!(backend = primary.backend(), "gpu collector initialised");
+        let mut out = vec![primary];
+        let extras = adapters::extras(&list, target.as_ref(), extra);
+        if !matches!(backend, GpuBackend::Auto | GpuBackend::Pdh) {
+            if !extras.is_empty() {
+                tracing::info!(
+                    gpu_backend = ?backend,
+                    "gpu_extra needs gpu_backend auto or pdh; reporting one GPU"
+                );
+            }
+            return out;
+        }
+        for a in extras {
+            let n = out.len() + 1;
+            let ctx = Ctx {
+                list: list.clone(),
+                target: Some(a.clone()),
+                pinned: true,
+                pin: format!("#{}", a.index),
+                strict: true,
+                exact: true,
+            };
+            match Self::build(backend, ctx, n) {
+                Some(c) => {
+                    tracing::info!(
+                        metric = %c.key,
+                        adapter = %a.label(),
+                        backend = c.backend(),
+                        "gpu collector initialised"
+                    );
+                    out.push(c);
+                }
+                None => tracing::info!(
+                    adapter = %a.label(),
+                    "gpu: no backend can read this GPU; not reported"
+                ),
+            }
+        }
+        out[0].with_adapters = out.len() == 1;
+        out
+    }
+
+    /// The `n`-th GPU metric (1 = `gpu`, 2 = `gpu2`, ...) from `backend`'s candidates.
+    fn build(backend: GpuBackend, ctx: Ctx, n: usize) -> Option<Self> {
         let cands: Vec<Probe> = match backend {
             GpuBackend::Nvml => vec![try_nvml],
             GpuBackend::Amdgpu => vec![try_amdgpu],
@@ -131,9 +210,20 @@ impl GpuCollector {
             _ if cfg!(windows) => vec![try_pdh, try_nvml],
             _ => vec![try_nvml, try_amdgpu, try_intel, try_pdh],
         };
-        let c = Self::from_candidates(cands, verify, ctx)?;
-        tracing::info!(backend = c.backend(), "gpu collector initialised");
-        Some(c)
+        let c = Self::from_candidates(cands, backend == GpuBackend::Auto, ctx)?;
+        Some(c.numbered(n))
+    }
+
+    /// Make this the `n`-th GPU metric (1 = the primary `gpu`).
+    fn numbered(mut self, n: usize) -> Self {
+        self.primary = n <= 1;
+        self.with_adapters = self.primary;
+        (self.key, self.label) = if self.primary {
+            ("gpu".into(), "GPU".into())
+        } else {
+            (format!("gpu{n}"), format!("GPU{n}"))
+        };
+        self
     }
 
     /// `verify`: Auto behaviour (check the first read, fall back at run time).
@@ -147,6 +237,10 @@ impl GpuCollector {
             (s, false)
         };
         Some(Self {
+            key: "gpu".into(),
+            label: "GPU".into(),
+            primary: true,
+            with_adapters: true,
             src,
             rest,
             ctx,
@@ -166,23 +260,38 @@ impl GpuCollector {
         let (v, mut d) = self.src.read();
         // Name the backend that produced this reading (before a possible switch below).
         d.insert("backend".into(), Value::from(self.src.backend()));
-        // Every backend shows what was detected (`detail.adapters`), even Intel sysfs.
-        if !d.contains_key("adapters") && !self.ctx.list.is_empty() {
-            let name = d.get("name").and_then(Value::as_str).map(str::to_string);
-            let chosen = d
-                .get("adapter_index")
-                .and_then(Value::as_u64)
-                .map(|i| i as usize)
-                .or_else(|| {
-                    let n = name?;
-                    let found = self.ctx.list.iter().find(|a| a.name == n)?;
-                    d.insert("adapter_index".into(), Value::from(found.index));
-                    Some(found.index)
-                });
-            d.insert(
-                "adapters".into(),
-                adapters::adapters_detail(&self.ctx.list, chosen, |_| Map::new()),
-            );
+        if !d.contains_key("adapter_index") {
+            // An extra serves exactly its target; a name could be shared by identical cards.
+            let found = if self.ctx.exact {
+                self.ctx.target.as_ref()
+            } else {
+                d.get("name")
+                    .and_then(Value::as_str)
+                    .and_then(|n| self.ctx.list.iter().find(|a| a.name == n))
+            };
+            if let Some(a) = found {
+                d.insert("adapter_index".into(), Value::from(a.index));
+            }
+        }
+        if self.with_adapters {
+            // Shows what was detected (`detail.adapters`), even with Intel sysfs.
+            if !d.contains_key("adapters") && !self.ctx.list.is_empty() {
+                let chosen = d
+                    .get("adapter_index")
+                    .and_then(Value::as_u64)
+                    .map(|i| i as usize);
+                d.insert(
+                    "adapters".into(),
+                    adapters::adapters_detail(&self.ctx.list, chosen, |_| Map::new()),
+                );
+            }
+        } else {
+            d.remove("adapters");
+        }
+        if !self.primary {
+            // The LUID adds nothing to the name; `selected_by` would always say "gpu_adapter".
+            d.remove("adapter");
+            d.remove("selected_by");
         }
         let v = v.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
         if !self.src.reports_utilisation() {
@@ -249,7 +358,7 @@ fn pick(rest: &mut VecDeque<Probe>, ctx: &Ctx) -> Option<(Box<dyn GpuSource>, bo
 
 impl Collector for GpuCollector {
     fn id(&self) -> &str {
-        "gpu"
+        &self.key
     }
 
     fn sample(&mut self, _dt: Duration) -> Option<Metric> {
@@ -260,13 +369,15 @@ impl Collector for GpuCollector {
 impl GpuCollector {
     fn sample_at(&mut self, now: Instant) -> Option<Metric> {
         let (v, d) = self.read(now);
-        let name = d.get("name").and_then(Value::as_str).map(str::to_string);
-        let index = d
-            .get("adapter_index")
-            .and_then(Value::as_u64)
-            .map(|i| i as usize);
-        adapters::set_current(name.map(|n| (index, n)));
-        Some(Metric::percent("GPU", v).with_detail(d))
+        if self.primary {
+            let name = d.get("name").and_then(Value::as_str).map(str::to_string);
+            let index = d
+                .get("adapter_index")
+                .and_then(Value::as_u64)
+                .map(|i| i as usize);
+            adapters::set_current(name.map(|n| (index, n)));
+        }
+        Some(Metric::percent(&self.label, v).with_detail(d))
     }
 }
 
@@ -307,7 +418,11 @@ fn try_intel(ctx: &Ctx) -> Option<Box<dyn GpuSource>> {
     }
     #[cfg(target_os = "linux")]
     {
-        if let Some(s) = intel::IntelGpu::probe(std::path::Path::new(sysfs::DRM_ROOT)) {
+        let only = ctx
+            .exact
+            .then(|| ctx.target.as_ref().map(|t| t.id.as_str()))
+            .flatten();
+        if let Some(s) = intel::IntelGpu::probe(std::path::Path::new(sysfs::DRM_ROOT), only) {
             return Some(Box::new(s));
         }
         tracing::debug!("gpu: no intel gpu frequency files found");
@@ -321,6 +436,10 @@ fn try_pdh(ctx: &Ctx) -> Option<Box<dyn GpuSource>> {
         // PDH sees every adapter, so it can always serve the target.
         // A registry-fallback target has no LUID, so PDH cannot match it: use the heuristics.
         let target = ctx.target.clone().filter(|t| t.id.starts_with("0x"));
+        if ctx.exact && target.is_none() {
+            // The heuristics would pick some other adapter, already reported as `gpu`.
+            return None;
+        }
         match pdh::PdhSource::new(ctx.list.clone(), target, ctx.pinned, ctx.pin.clone()) {
             Ok(s) => return Some(Box::new(s)),
             Err(e) => tracing::debug!("gpu: pdh unavailable: {e}"),
@@ -578,6 +697,50 @@ mod tests {
             "nvml serves the target"
         );
         assert!(ctx.declines(|t| t.vendor == Some(sysfs::VENDOR_INTEL)));
+    }
+
+    #[test]
+    fn extras_are_numbered_and_carry_no_adapter_list() {
+        fn with_list(_: &Ctx) -> Option<Box<dyn GpuSource>> {
+            struct S;
+            impl GpuSource for S {
+                fn backend(&self) -> &'static str {
+                    "s"
+                }
+                fn read(&mut self) -> (Option<f64>, Map<String, Value>) {
+                    let mut d = Map::new();
+                    d.insert("name".into(), Value::from("NVIDIA GeForce RTX 5070 Ti"));
+                    d.insert("adapters".into(), Value::Object(Map::new()));
+                    d.insert("adapter".into(), Value::from("0x00000000_0x00010c8a"));
+                    d.insert("selected_by".into(), Value::from("gpu_adapter"));
+                    (Some(5.0), d)
+                }
+            }
+            Some(Box::new(S))
+        }
+        let ctx = Ctx {
+            list: vec![
+                adapters::fake(0, "AMD Radeon AI PRO R9700", "a", 0x1002, 32768),
+                adapters::fake(1, "NVIDIA GeForce RTX 5070 Ti", "b", 0x10de, 16384),
+            ],
+            ..Ctx::default()
+        };
+        let mut c = GpuCollector::from_candidates(vec![with_list], true, ctx)
+            .unwrap()
+            .numbered(2);
+        assert_eq!(c.id(), "gpu2");
+        let m = serde_json::to_value(c.sample_at(Instant::now()).unwrap()).unwrap();
+        assert_eq!(m["label"], "GPU2");
+        assert_eq!(m["v"], 5.0);
+        assert_eq!(m["detail"]["adapter_index"], 1, "found by name");
+        for gone in ["adapters", "adapter", "selected_by"] {
+            assert!(m["detail"].get(gone).is_none(), "{gone}");
+        }
+        let p = GpuCollector::from_candidates(vec![good], true, Ctx::default())
+            .unwrap()
+            .numbered(1);
+        assert_eq!((p.id(), p.label.as_str()), ("gpu", "GPU"));
+        assert!(p.with_adapters, "a lone primary lists the adapters");
     }
 
     #[test]

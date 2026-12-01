@@ -28,8 +28,12 @@ pub struct IntelGpu {
 }
 
 impl IntelGpu {
-    pub fn probe(drm_root: &Path) -> Option<Self> {
+    /// The first Intel card with frequency files; with `only`, that card (`card1`) or none.
+    pub fn probe(drm_root: &Path, only: Option<&str>) -> Option<Self> {
         cards(drm_root).into_iter().find_map(|card| {
+            if only.is_some_and(|id| card.file_name().is_none_or(|n| n != id)) {
+                return None;
+            }
             let (vendor, device) = pci_ids(&card)?;
             if vendor != sysfs::VENDOR_INTEL {
                 return None;
@@ -91,7 +95,7 @@ mod tests {
         w(r, "card1/device/device", "0x5912\n");
         w(r, "card1/gt_cur_freq_mhz", "350\n");
         w(r, "card1/gt_max_freq_mhz", "1150\n");
-        let mut g = IntelGpu::probe(r).expect("intel found");
+        let mut g = IntelGpu::probe(r, None).expect("intel found");
         let (v, d) = g.read();
         assert_eq!(v, None);
         assert_eq!(d["name"], "Intel GPU [8086:5912]");
@@ -114,7 +118,7 @@ mod tests {
         w(r, "card0/device/device", "0x56a0\n");
         w(r, "card0/gt/gt0/rps_cur_freq_mhz", "900\n");
         w(r, "card0/gt/gt0/rps_max_freq_mhz", "2400\n");
-        let (_, d) = IntelGpu::probe(r).unwrap().read();
+        let (_, d) = IntelGpu::probe(r, None).unwrap().read();
         assert_eq!(d["freq_mhz"], 900);
         assert_eq!(d["max_freq_mhz"], 2400);
 
@@ -123,9 +127,24 @@ mod tests {
         w(r, "card0/device/vendor", "0x8086\n");
         w(r, "card0/device/device", "0xe20b\n");
         w(r, "card0/device/tile0/gt0/freq0/cur_freq", "1200\n");
-        let (_, d) = IntelGpu::probe(r).unwrap().read();
+        let (_, d) = IntelGpu::probe(r, None).unwrap().read();
         assert_eq!(d["freq_mhz"], 1200);
         assert!(!d.contains_key("max_freq_mhz"));
+    }
+
+    #[test]
+    fn only_serves_the_named_card() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        for (card, freq) in [("card0", "300\n"), ("card1", "2000\n")] {
+            w(r, &format!("{card}/device/vendor"), "0x8086\n");
+            w(r, &format!("{card}/device/device"), "0x56a0\n");
+            w(r, &format!("{card}/gt_cur_freq_mhz"), freq);
+        }
+        let freq = |only| IntelGpu::probe(r, only).unwrap().read().1["freq_mhz"].clone();
+        assert_eq!(freq(None), 300);
+        assert_eq!(freq(Some("card1")), 2000);
+        assert!(IntelGpu::probe(r, Some("card7")).is_none());
     }
 
     #[test]
@@ -135,6 +154,6 @@ mod tests {
         w(r, "card0/device/vendor", "0x1002\n");
         w(r, "card0/gt_cur_freq_mhz", "350\n");
         w(r, "card1/device/vendor", "0x8086\n");
-        assert!(IntelGpu::probe(r).is_none());
+        assert!(IntelGpu::probe(r, None).is_none());
     }
 }

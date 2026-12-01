@@ -32,7 +32,7 @@ mod util;
 
 pub use cpu::{cores_detail, CpuCollector};
 pub use disk::DiskCollector;
-pub use gpu::GpuCollector;
+pub use gpu::{GpuCollector, MAX_EXTRA_GPUS};
 #[cfg(not(windows))]
 pub use load::LoadCollector;
 pub use mem::MemCollector;
@@ -69,6 +69,40 @@ pub enum GpuBackend {
     None,
 }
 
+/// Which GPUs besides the primary one (`gpu`) are reported, as `gpu2`, `gpu3`, ...
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GpuExtra {
+    /// Only the primary GPU.
+    None,
+    /// Every other discrete GPU (integrated GPUs are left out).
+    #[default]
+    Discrete,
+    /// Every other detected GPU, integrated ones included.
+    All,
+}
+
+impl GpuExtra {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Discrete => "discrete",
+            Self::All => "all",
+        }
+    }
+}
+
+impl std::str::FromStr for GpuExtra {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Self::None,
+            "discrete" => Self::Discrete,
+            "all" => Self::All,
+            other => return Err(format!("unknown gpu_extra '{other}'")),
+        })
+    }
+}
+
 impl std::str::FromStr for GpuBackend {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -92,6 +126,9 @@ pub struct CollectorConfig {
     /// Which GPU to report: "auto" (most dedicated VRAM), "#N" (index in
     /// `gpu::adapters::list_adapters()`), or part of the adapter's name.
     pub gpu_adapter: String,
+    /// Other GPUs to report as `gpu2`, `gpu3`, ... (only with `GpuBackend::Auto` or `Pdh`,
+    /// the backends that serve exactly the adapter they are given).
+    pub gpu_extra: GpuExtra,
     /// Disk names to include (empty = all physical disks).
     pub disk_include: Vec<String>,
     /// `net`: interface-name prefixes to leave out (the same list and matching as
@@ -109,6 +146,7 @@ impl Default for CollectorConfig {
             enabled: Vec::new(),
             gpu_backend: GpuBackend::default(),
             gpu_adapter: String::new(),
+            gpu_extra: GpuExtra::default(),
             disk_include: Vec::new(),
             net_skip_prefixes: DEFAULT_NET_SKIP_PREFIXES
                 .iter()
@@ -155,7 +193,20 @@ impl Collectors {
                 "mem" => MemCollector::new().map(|c| Box::new(c) as _),
                 "disk" => DiskCollector::new(&cfg.disk_include).map(|c| Box::new(c) as _),
                 "gpu" => {
-                    GpuCollector::new(cfg.gpu_backend, &cfg.gpu_adapter).map(|c| Box::new(c) as _)
+                    let mut set =
+                        GpuCollector::new_set(cfg.gpu_backend, &cfg.gpu_adapter, cfg.gpu_extra)
+                            .into_iter();
+                    match set.next() {
+                        Some(primary) => {
+                            // The primary keeps `gpu`'s place; the others follow it.
+                            for c in std::iter::once(primary).chain(set) {
+                                tracing::debug!(metric = %c.id(), "collector enabled");
+                                inner.push(Box::new(c));
+                            }
+                            continue;
+                        }
+                        None => None,
+                    }
                 }
                 "net" => NetCollector::new(&cfg.net_skip_prefixes).map(|c| Box::new(c) as _),
                 "temp" => TempCollector::new().map(|c| Box::new(c) as _),
