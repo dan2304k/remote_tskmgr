@@ -13,12 +13,14 @@ file in `examples/`. Change this file first, then the code.
 | TCP unicast | off | one JSON object per line, `\n` terminated, UTF-8 | sender connects to `ip:port`; viewer listens; sender reconnects with backoff |
 
 * Default port is **48000** for every mode. Configurable on both ends.
-* A sender emits a **full packet every interval**. No deltas, no sessions, no handshake.
-  A viewer may join at any time; a lost datagram costs one sample and nothing else.
+* A sender emits a **packet every interval** with every metric's current value. No deltas,
+  no sessions, no handshake. A viewer may join at any time; a lost datagram costs one
+  sample. The one exception is the static detail keys (names and totals, see "Static detail
+  keys"), which may be repeated only every 30 s: a viewer that joins late or loses the
+  packet carrying them shows them up to 30 s later.
 * Keep packets under 1200 bytes. Senders warn above 1400 bytes (UDP fragmentation risk).
-  See "Static detail keys" for values that need not be repeated in every packet.
-  The reference sender then leaves out nested `detail` values (objects and lists), largest
-  first, and only after those whole `detail` objects, until the packet fits.
+  To fit, the reference sender leaves out nested `detail` values (objects and lists),
+  largest first, and only after those whole `detail` objects, until the packet fits.
 * A viewer must tolerate unknown fields anywhere and unknown metric keys.
 
 ### Viewer limits
@@ -126,15 +128,18 @@ second) / link speed × 100, capped at 100, for the busiest interface whose link
 known. Absent when no counted interface reports a link speed.
 
 Viewers may offer these as alternative views of `disk` (MB/s or active %) and `net` (MB/s,
-Mbps = MB/s × 8, or utilization %), and may show `gpu`, `gpu2`, … combined as one item (the
-reference viewers use the mean utilization of the GPUs that have a value, and sum the VRAM).
+Mbps = MB/s × 8, or utilization %), and may show `gpu`, `gpu2`, … combined as one item. The
+reference viewers use the mean utilization of the GPUs that have a value, and for memory sum
+`vram_used_mb` and `vram_total_mb` over the GPUs that report both (a GPU asleep, or one whose
+driver gives no VRAM figures, is left out of the memory % rather than blanking it).
 
 ### Static detail keys
 
 These detail keys hold values that rarely change: `name`, `total_mb`, `swap_total_mb`,
 `vram_total_mb`, `max_freq_mhz`. A sender may leave them out of a packet when it sent the
 same value for the same metric less than 30 s earlier; it must send them again when they
-change and at least every 30 s. A viewer keeps the last value of each per host and metric
+change and at least every 30 s. A value only counts as sent if it was in a packet that went
+out: one trimmed to fit the size limit, or not sent at all, is offered again next interval. A viewer keeps the last value of each per host and metric
 for 90 s and shows it while the key is absent. (Older viewers simply show fewer detail rows
 between repeats.)
 

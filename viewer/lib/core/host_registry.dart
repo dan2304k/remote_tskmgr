@@ -129,19 +129,32 @@ class HostState {
     _derived = deriveSeries(merged);
   }
 
+  /// When a packet last carried two or more GPUs.
+  DateTime? _multiGpuAt;
+
+  /// Whether `gpu` shows the combined GPUs now: Combine GPUs is on and the host reported
+  /// several GPUs within [kStaticDetailTtl] (a GPU missing from a few packets does not
+  /// switch the view back and forth).
+  bool get _combining {
+    final at = _multiGpuAt;
+    return views.combineGpus &&
+        at != null &&
+        lastSeen.difference(at) <= kStaticDetailTtl &&
+        identical(_mergedFor, latest) &&
+        _derived.containsKey(kGpuAllSeries);
+  }
+
   /// The latest metrics as the current [views] show them, in the sender's order: `disk`
-  /// and `net` in the chosen unit, and with combined GPUs one `gpu` metric (mean
-  /// utilization) instead of `gpu`, `gpu2`, ... Static detail values the sender left
-  /// out of this packet are filled in from earlier packets.
+  /// and `net` in the chosen unit, and with combined GPUs `gpu` as the combined metric
+  /// (mean utilization). `gpu2`, `gpu3`, ... stay in the map; [isFolded] says whether
+  /// they get a tile. Static detail values the sender left out of this packet are filled
+  /// in from earlier packets.
   Map<String, Metric> get metrics {
     final fresh = identical(_mergedFor, latest);
     final base = fresh ? _merged : latest.metrics;
     final derived = fresh ? _derived : const <String, Metric>{};
-    final combined = views.combineGpus && derived.containsKey(kGpuAllSeries);
     return {
-      for (final e in base.entries)
-        if (!(combined && isExtraGpuKey(e.key)))
-          e.key: derived[seriesKey(e.key)] ?? e.value,
+      for (final e in base.entries) e.key: derived[seriesKey(e.key)] ?? e.value,
     };
   }
 
@@ -149,7 +162,12 @@ class HostState {
   /// series when the latest packet produced it.
   String seriesKey(String key) {
     final derived = identical(_mergedFor, latest) ? _derived : const {};
-    return views.seriesFor(key, derived.containsKey);
+    final combining = _combining;
+    return views.seriesFor(
+      key,
+      (s) =>
+          derived.containsKey(s) && (combining || !s.startsWith(kGpuAllSeries)),
+    );
   }
 
   /// The history ring shown for metric [key] under the current [views].
@@ -172,13 +190,15 @@ class HostState {
     return v != null && v.isFinite ? m : null;
   }
 
-  /// Whether metric [key] is folded into another one by the current [views] (`gpu2`,
-  /// `gpu3`, ... while GPUs are combined), so it gets no tile of its own.
-  bool isFolded(String key) =>
-      views.combineGpus &&
+  /// Whether metric [key] is folded into `gpu` by the current [views] (`gpu2`, `gpu3`,
+  /// ... while GPUs are combined), so it gets no tile of its own. Only while `gpu` itself
+  /// is in the latest packet and [primaryShown] (its tile is on the card): otherwise the
+  /// combined figure would have nowhere to show and the GPUs would vanish.
+  bool isFolded(String key, {bool primaryShown = true}) =>
+      primaryShown &&
       isExtraGpuKey(key) &&
-      identical(_mergedFor, latest) &&
-      _derived.containsKey(kGpuAllSeries);
+      _combining &&
+      _merged.containsKey('gpu');
 
   /// Source address string of the last packet, for diagnostics ("192.168.1.10:51234 udp").
   String? lastSource;
@@ -356,6 +376,7 @@ class HostRegistry extends ChangeNotifier {
     }
     state.status = HostStatus.live;
     state.lastSource = source;
+    if (p.metrics.keys.where(isGpuKey).length >= 2) state._multiGpuAt = now;
     p.metrics.forEach((key, m) {
       if (!state.metricLastSeen.containsKey(key) &&
           state.metricLastSeen.length >= kMaxMetricKeysPerHost) {

@@ -41,7 +41,10 @@ class HostDetailScreen extends StatelessWidget {
 
   Widget _build(BuildContext context, DisplayConfig config, HostState host) {
     final peakHold = config.peakHoldSeconds;
-    final metrics = host.metrics;
+    final metrics = {
+      for (final e in host.metrics.entries)
+        if (!host.isFolded(e.key)) e.key: e.value,
+    };
     final landscape =
         MediaQuery.orientationOf(context) == Orientation.landscape;
     final c = RtmColors.of(context);

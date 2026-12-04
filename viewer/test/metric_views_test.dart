@@ -101,7 +101,9 @@ void main() {
       expect(d['gpu2#mem']!.v, 25);
       expect(d['gpu3#mem']!.v, isNull);
       expect(d.containsKey('gpu#all#mem'), isTrue);
-      expect(d['gpu#all#mem']!.v, isNull, reason: 'gpu3 has no VRAM figures');
+      // gpu3 reports no VRAM: the others still give 3000 of 12000 MB.
+      expect(d['gpu#all#mem']!.v, 25);
+      expect(d['gpu#all']!.detail!['vram_gpus'], 2);
       final two = deriveSeries({
         'gpu': gpu(60, used: 2000, total: 8000),
         'gpu2': gpu(20, used: 2000, total: 2000),
@@ -198,15 +200,39 @@ void main() {
       expect(h.metrics.keys, containsAll(['gpu', 'gpu2']));
       expect(h.isFolded('gpu2'), isFalse);
       reg.views = const MetricViews(combineGpus: true);
-      expect(h.metrics.containsKey('gpu2'), isFalse);
       expect(h.metrics['gpu']!.v, 40);
       expect(h.isFolded('gpu2'), isTrue);
       expect(h.ring('gpu')!.values, [40.0]);
-      // One GPU left: nothing to combine, gpu is itself.
+      // gpu2 missing for a packet: still combined, and the history has no gap.
       t = t.add(const Duration(seconds: 1));
       reg.ingest(pkt(2, metrics(gpus: {'gpu': gpu(70)})));
       expect(h.metrics['gpu']!.v, 70);
+      expect(h.seriesKey('gpu'), kGpuAllSeries);
+      expect(h.ring('gpu')!.values, [40.0, 70.0]);
+      t = t.add(const Duration(seconds: 1));
+      reg.ingest(pkt(3, metrics(gpus: gpus)));
+      expect(h.isFolded('gpu2'), isTrue);
+      expect(h.ring('gpu')!.values, [40.0, 70.0, 40.0]);
+      // One GPU for longer than the static-detail TTL: a single-GPU host again.
+      t = t.add(kStaticDetailTtl + const Duration(seconds: 1));
+      reg.ingest(pkt(4, metrics(gpus: {'gpu': gpu(70)})));
+      expect(h.seriesKey('gpu'), 'gpu');
       expect(h.isFolded('gpu2'), isFalse);
+    });
+
+    test('extras are not folded without the primary GPU', () {
+      reg.views = const MetricViews(combineGpus: true);
+      // gpu missing (its read failed): gpu2 and gpu3 keep their own tiles.
+      reg.ingest(pkt(1, metrics(gpus: {'gpu2': gpu(20), 'gpu3': gpu(40)})));
+      final h = reg.hosts['a']!;
+      expect(h.isFolded('gpu2'), isFalse);
+      expect(h.metrics['gpu2']!.v, 20);
+      // gpu present but its tile hidden: the same.
+      t = t.add(const Duration(seconds: 1));
+      reg.ingest(pkt(2, metrics(gpus: {'gpu': gpu(60), 'gpu2': gpu(20)})));
+      expect(h.isFolded('gpu2'), isTrue);
+      expect(h.isFolded('gpu2', primaryShown: false), isFalse);
+      expect(h.metrics['gpu2']!.v, 20, reason: 'kept for its own tile');
     });
 
     test('GPU secondary is the view not shown', () {

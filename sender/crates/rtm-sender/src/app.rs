@@ -551,7 +551,7 @@ impl State {
             // not advance and the first packet after resuming follows the last one sent.
             return;
         }
-        self.slow_detail.apply(now, &mut metrics);
+        let kept = self.slow_detail.strip(now, &mut metrics);
         let packet = build_packet(&self.meta, self.seq, self.ts.next(), metrics);
         self.seq += 1;
         if let Some(local) = &self.local {
@@ -571,6 +571,8 @@ impl State {
         };
         match sender.send(&packet) {
             Ok(bytes) => {
+                // Only values that went out, after any trimming, count as sent.
+                self.slow_detail.record(now, kept, &packet);
                 if !self.send_ok {
                     tracing::info!("sending recovered");
                     self.send_ok = true;
@@ -788,6 +790,57 @@ mod tests {
             p.metrics["cpu"]["detail"]["freq_mhz"], 4895,
             "scalars survive"
         );
+    }
+
+    #[test]
+    fn static_values_trimmed_out_reach_the_viewer_later() {
+        use rtm_protocol::serde_json::json;
+        // Eight GPUs with long names: the first packet is over the limit and loses whole
+        // GPU details. Those GPUs' names must still go out in a later packet.
+        let gpus = || -> Vec<(String, Metric)> {
+            (1..=8)
+                .map(|i| {
+                    let key = if i == 1 {
+                        "gpu".to_string()
+                    } else {
+                        format!("gpu{i}")
+                    };
+                    let d = json!({
+                        "name": format!("NVIDIA GeForce RTX 4090 Laptop GPU number {i} rev A1"),
+                        "vram_used_mb": 12345, "vram_total_mb": 24564,
+                        "temp_c": 77.5, "freq_mhz": 2520, "power_w": 321.5,
+                    });
+                    let m = Metric::percent(&format!("GPU{i}"), Some(50.0))
+                        .with_detail(d.as_object().unwrap().clone());
+                    (key, m)
+                })
+                .collect()
+        };
+        let m = meta(Some("secret"));
+        let mut slow = rtm_collect::SlowDetail::new();
+        let t0 = Instant::now();
+        let mut named = std::collections::BTreeSet::new();
+        let mut first_trimmed = false;
+        for tick in 0..4u32 {
+            let now = t0 + Duration::from_secs(u64::from(tick));
+            let mut metrics = gpus();
+            let kept = slow.strip(now, &mut metrics);
+            let p = build_packet(&m, u64::from(tick), 1000, metrics);
+            assert!(p.to_json().unwrap().len() <= PACKET_WARN_BYTES);
+            for (k, v) in &p.metrics {
+                if v["detail"]["name"].is_string() {
+                    named.insert(k.clone());
+                } else if tick == 0 {
+                    first_trimmed = true;
+                }
+            }
+            slow.record(now, kept, &p);
+        }
+        assert!(
+            first_trimmed,
+            "the test needs a first packet that is trimmed"
+        );
+        assert_eq!(named.len(), 8, "every GPU's name went out: {named:?}");
     }
 
     #[test]

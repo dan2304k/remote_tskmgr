@@ -23,12 +23,20 @@ List<MetricSlot> visibleSlots(
 }) {
   if (config.slots.isNotEmpty) {
     final t = now ?? DateTime.now();
-    return [
+    final shown = [
       for (final s in config.visibleSlots)
-        if (host.isMetricRecent(s.key, t) && !host.isFolded(s.key)) s,
+        if (host.isMetricRecent(s.key, t)) s,
+    ];
+    final gpuShown = shown.any((s) => s.key == 'gpu');
+    return [
+      for (final s in shown)
+        if (!host.isFolded(s.key, primaryShown: gpuShown)) s,
     ];
   }
-  return [for (final k in host.metrics.keys) MetricSlot(key: k)];
+  return [
+    for (final k in host.metrics.keys)
+      if (!host.isFolded(k)) MetricSlot(key: k),
+  ];
 }
 
 /// One host on the dashboard. Rebuilds on its own host's [HostState.changes], on

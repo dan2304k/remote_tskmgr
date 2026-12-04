@@ -56,6 +56,8 @@ pub struct Host {
     /// Fed in-process by this PC's own sender.
     pub local: bool,
     pub packets: u64,
+    /// When a packet last carried two or more GPUs.
+    multi_gpu_at: Option<Instant>,
 }
 
 impl Host {
@@ -101,19 +103,35 @@ impl Host {
         out.extend(extra.into_iter().map(|(k, _)| (k.clone(), None)));
         out
     }
+    /// Whether `gpu` shows the combined GPUs: Combine GPUs is on and the host reported several
+    /// GPUs within [`views::STATIC_DETAIL_TTL`] (a GPU missing from a few packets does not
+    /// switch the row back and forth).
+    fn combining(&self, views: &Views) -> bool {
+        views.combine_gpus
+            && self.multi_gpu_at.is_some_and(|at| {
+                self.last_seen.saturating_duration_since(at) <= views::STATIC_DETAIL_TTL
+            })
+            && self.derived.iter().any(|(k, _)| k == views::GPU_ALL)
+    }
+
     /// The history key `views` show for metric `key`.
     pub fn series_key(&self, key: &str, views: &Views) -> String {
-        views.series_for(key, |s| self.derived.iter().any(|(k, _)| k == s))
+        let combining = self.combining(views);
+        views.series_for(key, |s| {
+            self.derived.iter().any(|(k, _)| k == s)
+                && (combining || !s.starts_with(views::GPU_ALL))
+        })
     }
 
     /// [`Host::shown_metrics`] as `views` show them: `disk` / `net` in the chosen unit, and
     /// with combined GPUs one `gpu` (mean utilization) instead of `gpu`, `gpu2`, ... The key
-    /// stays the metric key; use [`Host::series_key`] for its history.
+    /// stays the metric key; use [`Host::series_key`] for its history. The other GPUs are
+    /// folded into `gpu` only while `gpu` itself is in the latest packet.
     pub fn shown_with(&self, views: &Views) -> Vec<(String, Option<Metric>)> {
-        let combined = views.combine_gpus && self.derived.iter().any(|(k, _)| k == views::GPU_ALL);
+        let fold = self.combining(views) && self.metrics.iter().any(|(k, _)| k == "gpu");
         self.shown_metrics()
             .into_iter()
-            .filter(|(k, _)| !(combined && views::is_extra_gpu(k)))
+            .filter(|(k, _)| !(fold && views::is_extra_gpu(k)))
             .map(|(k, m)| {
                 let s = self.series_key(&k, views);
                 let m = m.map(|m| {
@@ -218,6 +236,7 @@ impl Registry {
             source: String::new(),
             local,
             packets: 0,
+            multi_gpu_at: None,
         });
         h.name = clean(&p.host);
         h.os = clean(&p.os).chars().take(16).collect();
@@ -228,6 +247,9 @@ impl Registry {
         h.source = source.to_string();
         h.local = local;
         h.packets += 1;
+        if metrics.iter().filter(|(k, _)| views::is_gpu(k)).count() >= 2 {
+            h.multi_gpu_at = Some(now);
+        }
         for (k, m) in &metrics {
             let ring = h.history.entry(k.clone()).or_default();
             if ring.len() == HISTORY_LEN {
@@ -374,6 +396,56 @@ mod tests {
         let series = h.series_key("disk", &v);
         let hist: Vec<Option<f64>> = h.history[&series].iter().copied().collect();
         assert_eq!(hist, [Some(10.0), Some(20.0), Some(30.0)]);
+    }
+
+    #[test]
+    fn combined_gpus_ride_out_a_missing_gpu() {
+        use crate::views::Views;
+        let t = Instant::now();
+        let mut r = Registry::default();
+        let v = Views {
+            combine_gpus: true,
+            ..Views::default()
+        };
+        let two = [("gpu", Some(60.0)), ("gpu2", Some(20.0))];
+        assert!(r.ingest(&pkt("a", 1, 10_000, &two), "x", false, t));
+        // gpu2 missing for a packet: still combined, no gap in the history.
+        let t1 = t + Duration::from_secs(1);
+        assert!(r.ingest(&pkt("a", 2, 11_000, &[("gpu", Some(70.0))]), "x", false, t1));
+        let h = r.get("a").unwrap();
+        assert_eq!(h.series_key("gpu", &v), "gpu#all");
+        let hist: Vec<Option<f64>> = h.history["gpu#all"].iter().copied().collect();
+        assert_eq!(hist, [Some(40.0), Some(70.0)]);
+        // A single-GPU host again once the static-detail TTL has passed.
+        let t2 = t1 + crate::views::STATIC_DETAIL_TTL + Duration::from_secs(1);
+        assert!(r.ingest(&pkt("a", 3, 12_000, &[("gpu", Some(70.0))]), "x", false, t2));
+        assert_eq!(r.get("a").unwrap().series_key("gpu", &v), "gpu");
+    }
+
+    #[test]
+    fn extras_are_not_folded_without_the_primary_gpu() {
+        use crate::views::Views;
+        let t = Instant::now();
+        let mut r = Registry::default();
+        let v = Views {
+            combine_gpus: true,
+            ..Views::default()
+        };
+        let p = pkt(
+            "a",
+            1,
+            10_000,
+            &[("gpu2", Some(20.0)), ("gpu3", Some(40.0))],
+        );
+        assert!(r.ingest(&p, "x", false, t));
+        let keys: Vec<String> = r
+            .get("a")
+            .unwrap()
+            .shown_with(&v)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(keys, ["gpu2", "gpu3"]);
     }
 
     #[test]

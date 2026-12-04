@@ -9,9 +9,10 @@
 //! * Windows: PDH `\PhysicalDisk(*)\% Idle Time`; active = 100 - idle. `_Total` is skipped.
 //! * Elsewhere: not available (`None`, the key is left out).
 //!
-//! With `disk_include` set, only physical disks that hold an included disk / partition /
-//! volume count (Linux: by the disk's name, its partitions' names, or the device-mapper names
-//! stacked on them; Windows: by the drive letters in the PhysicalDisk instance name).
+//! `disk_include` is applied by the disk collector, the same way as for throughput: it passes
+//! the physical disks under the included volumes (Linux: whole-disk names found by walking
+//! partitions and device-mapper / md stacks down in sysfs, see [`linux::whole_disks_of`];
+//! Windows: the volumes' drive letters, matched against the PhysicalDisk instance names).
 
 /// Active time of the busiest included disk since the previous call, in % (0..=100), or
 /// `None` when no physical disk is visible.
@@ -23,30 +24,30 @@ pub(crate) struct ActiveTime {
 }
 
 impl ActiveTime {
-    pub(crate) fn new(include: &[String]) -> Self {
-        let _ = include;
+    pub(crate) fn new() -> Self {
         Self {
             #[cfg(target_os = "linux")]
-            linux: linux::Ticks::new(std::path::Path::new("/"), include),
+            linux: linux::Ticks::new(std::path::Path::new("/")),
             #[cfg(windows)]
-            pdh: windows_pdh::IdleTime::new(include)
+            pdh: windows_pdh::IdleTime::new()
                 .map_err(|e| tracing::info!("disk: active time unavailable: {e}"))
                 .ok(),
         }
     }
 
-    /// `secs`: wall time since the previous call.
-    pub(crate) fn sample(&mut self, secs: f64) -> Option<f64> {
+    /// `secs`: wall time since the previous call. `only`: the disks to count (Linux: whole
+    /// disk names; Windows: drive letters such as `C:`), or `None` for every physical disk.
+    pub(crate) fn sample(&mut self, secs: f64, only: Option<&[String]>) -> Option<f64> {
         #[cfg(target_os = "linux")]
-        let v = self.linux.sample(secs);
+        let v = self.linux.sample(secs, only);
         #[cfg(windows)]
         let v = {
             let _ = secs;
-            self.pdh.as_mut().and_then(|p| p.sample())
+            self.pdh.as_mut().and_then(|p| p.sample(only))
         };
         #[cfg(not(any(target_os = "linux", windows)))]
         let v = {
-            let _ = secs;
+            let _ = (secs, only);
             None
         };
         v
@@ -61,21 +62,18 @@ pub(crate) fn busy_pct(busy_ms: u64, secs: f64) -> f64 {
     (busy_ms as f64 / (secs * 1000.0) * 100.0).clamp(0.0, 100.0)
 }
 
-/// Whether `include` names `candidates` (disk, partition or mapper names; drive letters).
-/// Empty `include` counts every disk.
-pub(crate) fn includes(include: &[String], candidates: &[String]) -> bool {
-    include.is_empty()
-        || include.iter().any(|i| {
-            let i = i.trim().trim_start_matches("/dev/");
-            let i = i.strip_prefix("mapper/").unwrap_or(i);
-            let i = i.trim_end_matches(['\\', '/']);
-            candidates.iter().any(|c| c.eq_ignore_ascii_case(i))
-        })
+/// Whether a disk named by any of `names` (a whole-disk name; or the parts of a Windows
+/// PhysicalDisk instance name such as `0 C: D:`) is one of `only`. `None` selects all.
+pub(crate) fn selected(only: Option<&[String]>, names: &[&str]) -> bool {
+    only.is_none_or(|only| {
+        only.iter()
+            .any(|o| names.iter().any(|n| n.eq_ignore_ascii_case(o)))
+    })
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod linux {
-    use super::{busy_pct, includes};
+    use super::{busy_pct, selected};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
 
@@ -89,8 +87,8 @@ pub(crate) mod linux {
             .collect()
     }
 
-    /// Whole physical disks under `root/sys/block` that `include` selects.
-    pub(crate) fn physical_disks(root: &Path, include: &[String]) -> Vec<String> {
+    /// Whole physical disks under `root/sys/block`: entries with a `device` link.
+    pub(crate) fn physical_disks(root: &Path) -> Vec<String> {
         let block = root.join("sys/block");
         let Ok(rd) = std::fs::read_dir(&block) else {
             return Vec::new();
@@ -99,38 +97,67 @@ pub(crate) mod linux {
             .flatten()
             .filter(|e| e.path().join("device").exists())
             .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|name| includes(include, &names_of(&block, name)))
             .collect();
         out.sort();
         out
     }
 
-    /// The disk's own name, its partitions, and the device-mapper names stacked on either.
-    fn names_of(block: &Path, disk: &str) -> Vec<String> {
-        let dir = block.join(disk);
-        let mut nodes: Vec<PathBuf> = vec![dir.clone()];
-        let mut names = vec![disk.to_string()];
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                let n = e.file_name().to_string_lossy().into_owned();
-                if n.starts_with(disk) {
-                    names.push(n);
-                    nodes.push(e.path());
+    /// The whole physical disks under block device `dev` (`/dev/nvme0n1p2`, `sda`,
+    /// `/dev/mapper/vgubuntu-root`, `dm-1`, `md0`): a partition's disk, and for device-mapper
+    /// or md devices the disks under every layer of `slaves/` (LUKS on LVM, LVM on RAID, ...).
+    /// Empty when `dev` is not found in sysfs.
+    pub(crate) fn whole_disks_of(root: &Path, dev: &str) -> Vec<String> {
+        let block = root.join("sys/block");
+        let dev = dev.trim();
+        let dev = dev.strip_prefix("/dev/").unwrap_or(dev);
+        let node = match dev.strip_prefix("mapper/") {
+            Some(name) => dm_node(&block, name),
+            None => Some(dev.to_string()),
+        };
+        let mut out = Vec::new();
+        if let Some(n) = node {
+            walk(&block, &n, 0, &mut out);
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The `dm-N` entry whose `dm/name` is `name`.
+    fn dm_node(block: &Path, name: &str) -> Option<String> {
+        std::fs::read_dir(block).ok()?.flatten().find_map(|e| {
+            let n = std::fs::read_to_string(e.path().join("dm/name")).ok()?;
+            (n.trim() == name).then(|| e.file_name().to_string_lossy().into_owned())
+        })
+    }
+
+    fn walk(block: &Path, node: &str, depth: u32, out: &mut Vec<String>) {
+        if depth > 8 || node.is_empty() || node.contains('/') {
+            return;
+        }
+        let dir = block.join(node);
+        if dir.is_dir() {
+            if dir.join("device").exists() {
+                out.push(node.to_string());
+                return;
+            }
+            if let Ok(rd) = std::fs::read_dir(dir.join("slaves")) {
+                for s in rd.flatten() {
+                    walk(block, &s.file_name().to_string_lossy(), depth + 1, out);
                 }
             }
+            return;
         }
-        for node in nodes {
-            let Ok(rd) = std::fs::read_dir(node.join("holders")) else {
-                continue;
-            };
-            for h in rd.flatten() {
-                let dm = block.join(h.file_name()).join("dm/name");
-                if let Ok(n) = std::fs::read_to_string(dm) {
-                    names.push(n.trim().to_string());
-                }
+        // A partition: `sys/block/<disk>/<partition>`.
+        let Ok(rd) = std::fs::read_dir(block) else {
+            return;
+        };
+        for e in rd.flatten() {
+            if e.path().join(node).is_dir() {
+                walk(block, &e.file_name().to_string_lossy(), depth + 1, out);
+                return;
             }
         }
-        names
     }
 
     /// How often the disk list is read again (hot-plug).
@@ -138,18 +165,16 @@ pub(crate) mod linux {
 
     pub(crate) struct Ticks {
         root: PathBuf,
-        include: Vec<String>,
         disks: Vec<String>,
         listed: std::time::Instant,
         prev: HashMap<String, u64>,
     }
 
     impl Ticks {
-        pub(crate) fn new(root: &Path, include: &[String]) -> Self {
+        pub(crate) fn new(root: &Path) -> Self {
             let mut me = Self {
                 root: root.to_path_buf(),
-                include: include.to_vec(),
-                disks: physical_disks(root, include),
+                disks: physical_disks(root),
                 listed: std::time::Instant::now(),
                 prev: HashMap::new(),
             };
@@ -163,14 +188,14 @@ pub(crate) mod linux {
                 .unwrap_or_default()
         }
 
-        pub(crate) fn sample(&mut self, secs: f64) -> Option<f64> {
+        pub(crate) fn sample(&mut self, secs: f64, only: Option<&[String]>) -> Option<f64> {
             if self.listed.elapsed() >= RELIST {
-                self.disks = physical_disks(&self.root, &self.include);
+                self.disks = physical_disks(&self.root);
                 self.listed = std::time::Instant::now();
             }
             let now = self.read();
             let mut best: Option<f64> = None;
-            for d in &self.disks {
+            for d in self.disks.iter().filter(|d| selected(only, &[d.as_str()])) {
                 let (Some(t), Some(p)) = (now.get(d), self.prev.get(d)) else {
                     continue;
                 };
@@ -197,7 +222,6 @@ mod windows_pdh {
     pub(crate) struct IdleTime {
         query: PDH_HQUERY,
         counter: PDH_HCOUNTER,
-        include: Vec<String>,
     }
 
     // SAFETY: PDH handles are opaque tokens owned exclusively by this struct and not tied to
@@ -205,7 +229,7 @@ mod windows_pdh {
     unsafe impl Send for IdleTime {}
 
     impl IdleTime {
-        pub(crate) fn new(include: &[String]) -> Result<Self, String> {
+        pub(crate) fn new() -> Result<Self, String> {
             unsafe {
                 let mut query = PDH_HQUERY::default();
                 let st = PdhOpenQueryW(PCWSTR::null(), 0, &mut query);
@@ -225,15 +249,11 @@ mod windows_pdh {
                 }
                 // Baseline: the first `sample` then has an interval to compute over.
                 let _ = PdhCollectQueryData(query);
-                Ok(Self {
-                    query,
-                    counter,
-                    include: include.to_vec(),
-                })
+                Ok(Self { query, counter })
             }
         }
 
-        pub(crate) fn sample(&mut self) -> Option<f64> {
+        pub(crate) fn sample(&mut self, only: Option<&[String]>) -> Option<f64> {
             if unsafe { PdhCollectQueryData(self.query) } != ERROR_SUCCESS {
                 return None;
             }
@@ -243,8 +263,8 @@ mod windows_pdh {
                 .filter(|(name, _)| name != "_Total")
                 .filter(|(name, _)| {
                     // "0 C: D:" -> ["0", "C:", "D:"]
-                    let parts: Vec<String> = name.split_whitespace().map(str::to_string).collect();
-                    super::includes(&self.include, &parts)
+                    let parts: Vec<&str> = name.split_whitespace().collect();
+                    super::selected(only, &parts)
                 })
                 .map(|(_, idle)| (100.0 - idle).clamp(0.0, 100.0))
                 .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))))
@@ -327,17 +347,16 @@ mod tests {
     }
 
     #[test]
-    fn include_matching() {
+    fn selection() {
         let c = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(includes(&[], &c(&["sda"])));
-        assert!(includes(&c(&["/dev/sda1"]), &c(&["sda", "sda1"])));
-        assert!(includes(
-            &c(&["/dev/mapper/vg-root"]),
-            &c(&["nvme0n1", "vg-root"])
-        ));
-        assert!(includes(&c(&["C:\\"]), &c(&["0", "C:", "D:"])));
-        assert!(includes(&c(&["c:"]), &c(&["0", "C:"])));
-        assert!(!includes(&c(&["sdb"]), &c(&["sda", "sda1"])));
+        assert!(selected(None, &["sda"]));
+        assert!(selected(Some(&c(&["sda"])), &["sda"]));
+        assert!(!selected(Some(&c(&["sdb"])), &["sda"]));
+        assert!(selected(Some(&c(&["c:"])), &["0", "C:", "D:"]));
+        assert!(
+            !selected(Some(&[]), &["sda"]),
+            "empty selection counts nothing"
+        );
     }
 
     #[test]
@@ -350,6 +369,7 @@ mod tests {
         mk("sys/block/sda/device");
         mk("sys/block/sda/sda2/holders/dm-0");
         mk("sys/block/dm-0/dm");
+        mk("sys/block/dm-0/slaves/sda2");
         std::fs::write(r.join("sys/block/dm-0/dm/name"), "vg-root\n").unwrap();
         mk("sys/block/loop0");
         mk("sys/block/nvme0n1/device");
@@ -365,16 +385,55 @@ mod tests {
             linux::parse_diskstats(&stats(1000, 7)).get("nvme0n1"),
             Some(&7)
         );
-        assert_eq!(linux::physical_disks(r, &[]), ["nvme0n1", "sda"]);
-        assert_eq!(linux::physical_disks(r, &["vg-root".into()]), ["sda"]);
+        assert_eq!(linux::physical_disks(r), ["nvme0n1", "sda"]);
+        assert_eq!(linux::whole_disks_of(r, "/dev/mapper/vg-root"), ["sda"]);
 
-        let mut all = linux::Ticks::new(r, &[]);
-        let mut nvme = linux::Ticks::new(r, &["nvme0n1".into()]);
+        let mut all = linux::Ticks::new(r);
+        let mut nvme = linux::Ticks::new(r);
+        let only = vec!["nvme0n1".to_string()];
         std::fs::write(r.join("proc/diskstats"), stats(1250, 900)).unwrap();
-        assert_eq!(all.sample(1.0), Some(90.0), "busiest disk");
-        assert_eq!(nvme.sample(1.0), Some(90.0));
+        assert_eq!(all.sample(1.0, None), Some(90.0), "busiest disk");
+        assert_eq!(nvme.sample(1.0, Some(&only)), Some(90.0));
         std::fs::write(r.join("proc/diskstats"), stats(1500, 900)).unwrap();
-        assert_eq!(all.sample(1.0), Some(25.0));
-        assert_eq!(linux::Ticks::new(r, &["sdz".into()]).sample(1.0), None);
+        assert_eq!(all.sample(1.0, None), Some(25.0));
+        let none = vec!["sdz".to_string()];
+        assert_eq!(linux::Ticks::new(r).sample(1.0, Some(&none)), None);
+    }
+
+    #[test]
+    fn whole_disks_through_stacks() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        let mk = |p: &str| std::fs::create_dir_all(r.join(p)).unwrap();
+        let name = |dm: &str, n: &str| {
+            mk(&format!("sys/block/{dm}/dm"));
+            std::fs::write(r.join(format!("sys/block/{dm}/dm/name")), format!("{n}\n")).unwrap();
+        };
+        // Ubuntu's encrypted default: nvme0n1p3 -> dm-0 (LUKS) -> dm-1 (LVM root).
+        mk("sys/block/nvme0n1/device");
+        mk("sys/block/nvme0n1/nvme0n1p3");
+        mk("sys/block/dm-0/slaves/nvme0n1p3");
+        name("dm-0", "nvme0n1p3_crypt");
+        mk("sys/block/dm-1/slaves/dm-0");
+        name("dm-1", "vgubuntu-root");
+        // LVM on md RAID1 over two disks.
+        mk("sys/block/sda/device");
+        mk("sys/block/sda/sda1");
+        mk("sys/block/sdb/device");
+        mk("sys/block/sdb/sdb1");
+        mk("sys/block/md0/slaves/sda1");
+        mk("sys/block/md0/slaves/sdb1");
+        mk("sys/block/dm-2/slaves/md0");
+        name("dm-2", "vgdata-home");
+
+        let w = |d: &str| linux::whole_disks_of(r, d);
+        assert_eq!(w("/dev/mapper/vgubuntu-root"), ["nvme0n1"]);
+        assert_eq!(w("/dev/dm-1"), ["nvme0n1"]);
+        assert_eq!(w("/dev/nvme0n1p3"), ["nvme0n1"]);
+        assert_eq!(w("nvme0n1"), ["nvme0n1"]);
+        assert_eq!(w("/dev/mapper/vgdata-home"), ["sda", "sdb"]);
+        assert_eq!(w("/dev/md0"), ["sda", "sdb"]);
+        assert!(w("/dev/mapper/missing").is_empty());
+        assert!(w("tmpfs").is_empty());
     }
 }

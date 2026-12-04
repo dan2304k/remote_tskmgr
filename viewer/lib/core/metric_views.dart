@@ -184,7 +184,9 @@ Map<String, Metric> deriveSeries(Map<String, Metric> metrics) {
       detail: net.detail,
     );
   }
-  final combined = combineGpus(metrics);
+  // Derived for one GPU too, so the combined history has no gaps while a multi-GPU host
+  // briefly reports fewer GPUs; HostState decides when it is shown.
+  final combined = combineGpus(metrics, min: 1);
   if (combined != null) out[kGpuAllSeries] = combined;
   for (final e in [
     ...metrics.entries.where((e) => isGpuKey(e.key)),
@@ -216,30 +218,36 @@ Metric gpuMemory(Metric gpu) {
   );
 }
 
-/// `gpu`, `gpu2`, ... as one metric, or null when the packet has fewer than two GPUs.
+/// `gpu`, `gpu2`, ... as one metric, or null when the packet has fewer than [min] GPUs.
 /// The value is the mean utilization of the GPUs that have one (null if none has);
-/// `detail` lists each GPU's value and sums the VRAM figures.
-Metric? combineGpus(Map<String, Metric> metrics) {
+/// `detail` lists each GPU's value and sums the VRAM figures of the GPUs that report
+/// both used and total (`vram_gpus`: how many did).
+Metric? combineGpus(Map<String, Metric> metrics, {int min = 2}) {
   final gpus = [
     for (final e in metrics.entries)
       if (e.key == 'gpu' || isExtraGpuKey(e.key)) e,
   ];
-  if (gpus.length < 2) return null;
+  if (gpus.isEmpty || gpus.length < min) return null;
   var sum = 0.0;
   var n = 0;
   final detail = <String, dynamic>{'gpus': gpus.length};
-  for (final key in const ['vram_used_mb', 'vram_total_mb']) {
-    var total = 0.0;
-    var all = true;
-    for (final g in gpus) {
-      final x = _num(g.value.detail, key);
-      if (x == null) {
-        all = false;
-        break;
-      }
-      total += x;
-    }
-    if (all) detail[key] = total.round();
+  // Only GPUs that report both figures, so used and total cover the same GPUs (an amdgpu
+  // GPU asleep or an Intel one reports neither; the others still give a memory %).
+  var used = 0.0;
+  var total = 0.0;
+  var withVram = 0;
+  for (final g in gpus) {
+    final u = _num(g.value.detail, 'vram_used_mb');
+    final t = _num(g.value.detail, 'vram_total_mb');
+    if (u == null || t == null) continue;
+    used += u;
+    total += t;
+    withVram++;
+  }
+  if (withVram > 0) {
+    detail['vram_used_mb'] = used.round();
+    detail['vram_total_mb'] = total.round();
+    detail['vram_gpus'] = withVram;
   }
   for (final g in gpus) {
     final v = g.value.v;

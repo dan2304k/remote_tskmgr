@@ -124,6 +124,7 @@ fn every_gpu_is_reported_once() {
     }
     assert_eq!(ids.last().map(String::as_str), Some("mem"), "{ids:?}");
     let s = c.sample_all(Duration::from_secs(1));
+    let mut seen = Vec::new();
     for (k, m) in s.iter().filter(|(k, _)| k != "mem") {
         check(k, m);
         let d = m.detail.as_ref().unwrap();
@@ -131,7 +132,11 @@ fn every_gpu_is_reported_once() {
         for gone in rtm_collect::gpu::DIAGNOSTIC_KEYS {
             assert!(!d.contains_key(*gone), "{k}: {gone} is not sent");
         }
-
+        // Still in the collector's output (the sender strips it from the packet).
+        if let Some(i) = d.get("adapter_index").and_then(|v| v.as_u64()) {
+            assert!(!seen.contains(&i), "{k}: adapter #{i} reported twice");
+            seen.push(i);
+        }
         eprintln!(
             "{k}: {:?} {}",
             m.v,

@@ -221,7 +221,9 @@ pub fn derive_series(metrics: &[(String, Metric)]) -> Vec<(String, Metric)> {
         let v = num(n.detail.as_ref(), "util_pct");
         out.push((NET_UTIL.into(), derived(v, "%", n, Some(100.0))));
     }
-    let combined = combine_gpus(metrics);
+    // Derived for one GPU too, so the combined history has no gaps while a multi-GPU host
+    // briefly reports fewer GPUs; `Host` decides when it is shown.
+    let combined = combine_gpus_min(metrics, 1);
     for (k, m) in metrics.iter().filter(|(k, _)| is_gpu(k)) {
         out.push((gpu_memory_series(k), gpu_memory(m)));
     }
@@ -257,20 +259,35 @@ pub fn gpu_memory(gpu: &Metric) -> Metric {
 /// `gpu`, `gpu2`, ... as one metric (mean utilization of those with a value, VRAM summed),
 /// or `None` with fewer than two GPUs.
 pub fn combine_gpus(metrics: &[(String, Metric)]) -> Option<Metric> {
+    combine_gpus_min(metrics, 2)
+}
+
+/// [`combine_gpus`] for packets with at least `min` GPUs.
+fn combine_gpus_min(metrics: &[(String, Metric)], min: usize) -> Option<Metric> {
     let gpus: Vec<&(String, Metric)> = metrics
         .iter()
         .filter(|(k, _)| k == "gpu" || is_extra_gpu(k))
         .collect();
-    if gpus.len() < 2 {
+    if gpus.is_empty() || gpus.len() < min {
         return None;
     }
     let mut d = Map::new();
     d.insert("gpus".into(), Value::from(gpus.len()));
-    for key in ["vram_used_mb", "vram_total_mb"] {
-        let sum: Option<f64> = gpus.iter().map(|(_, m)| num(m.detail.as_ref(), key)).sum();
-        if let Some(s) = sum {
-            d.insert(key.into(), Value::from(s.round() as u64));
-        }
+    // VRAM of the GPUs that report both figures, so used and total cover the same GPUs (an
+    // amdgpu GPU asleep or an Intel one reports neither; the others still give a memory %).
+    let vram: Vec<(f64, f64)> = gpus
+        .iter()
+        .filter_map(|(_, m)| {
+            let d = m.detail.as_ref();
+            Some((num(d, "vram_used_mb")?, num(d, "vram_total_mb")?))
+        })
+        .collect();
+    if !vram.is_empty() {
+        let used: f64 = vram.iter().map(|v| v.0).sum();
+        let total: f64 = vram.iter().map(|v| v.1).sum();
+        d.insert("vram_used_mb".into(), Value::from(used.round() as u64));
+        d.insert("vram_total_mb".into(), Value::from(total.round() as u64));
+        d.insert("vram_gpus".into(), Value::from(vram.len()));
     }
     let vals: Vec<f64> = gpus
         .iter()
@@ -440,8 +457,10 @@ mod tests {
         assert_eq!(g.v, Some(40.0), "null GPU left out of the mean");
         let gd = g.detail.as_ref().unwrap();
         assert_eq!(gd["gpus"], 3);
-        assert_eq!(gd["vram_total_mb"], 14000);
-        assert!(gd.get("vram_used_mb").is_none(), "not every GPU reports it");
+        assert!(
+            gd.get("vram_total_mb").is_none() && gd.get("vram_used_mb").is_none(),
+            "no GPU reports both figures"
+        );
         assert_eq!(gd["gpu2"]["name"], "B");
         assert!(combine_gpus(&sample(None)[..4]).is_none(), "one GPU");
     }
@@ -463,7 +482,10 @@ mod tests {
         assert_eq!(with_used["gpu2#mem"].label, "VRAM2");
         assert_eq!(with_used["gpu2#mem"].v, Some(50.0));
         assert_eq!(with_used["gpu3#mem"].v, None);
-        assert_eq!(with_used["gpu#all#mem"].v, None, "gpu3 has no used figure");
+        // gpu3 reports no used figure: the others give 4000 of 12000 MB.
+        let all_mem = with_used["gpu#all#mem"].v.unwrap();
+        assert!((all_mem - 100.0 / 3.0).abs() < 1e-9, "{all_mem}");
+        assert_eq!(with_used[GPU_ALL].detail.as_ref().unwrap()["vram_gpus"], 2);
         let v = Views {
             gpu: GpuView::Memory,
             combine_gpus: true,

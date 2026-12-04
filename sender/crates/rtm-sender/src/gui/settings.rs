@@ -777,7 +777,7 @@ fn form_ui(ui: &mut egui::Ui, f: &mut Form, show_secret: &mut bool, adapters: &[
         ui,
         "disks",
         "Disks to include (empty = all physical disks)",
-        "nvme0n1",
+        "nvme0n1 or /",
         &mut f.disk_include,
         no_hint(check_name),
     );

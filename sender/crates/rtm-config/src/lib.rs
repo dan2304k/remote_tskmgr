@@ -70,6 +70,8 @@ pub struct Metrics {
     /// Other GPUs reported as `gpu2`, `gpu3`, ...: "discrete" (every other discrete GPU),
     /// "all" (integrated ones too) or "none". Needs gpu_backend auto or pdh.
     pub gpu_extra: String,
+    /// Volumes counted by `disk`: whole disks (`nvme0n1`, which selects their partitions),
+    /// partitions, `/dev/mapper/` names or mount points (`/`, `C:`). Empty = all.
     pub disk_include: Vec<String>,
 }
 
@@ -866,7 +868,7 @@ enabled = ["cpu", "gpu", "mem", "disk"]   # order is the display order hint; ext
 gpu_backend = "auto"                      # auto | nvml | amdgpu | intel | pdh | none
 gpu_adapter = "auto"                      # auto (most VRAM) | an index like #1 | part of the name, e.g. R9700
 gpu_extra = "discrete"                    # other GPUs, sent as gpu2, gpu3..: discrete | all (iGPUs too) | none
-disk_include = []                         # empty = all physical disks
+disk_include = []                         # empty = all; else disks (nvme0n1), partitions, /dev/mapper names or mount points (/, C:)
 
 [gui]
 start_minimized = true     # tray only at launch; false = open the settings window

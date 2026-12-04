@@ -132,7 +132,8 @@ pub struct CollectorConfig {
     /// Other GPUs to report as `gpu2`, `gpu3`, ... (only with `GpuBackend::Auto` or `Pdh`,
     /// the backends that serve exactly the adapter they are given).
     pub gpu_extra: GpuExtra,
-    /// Disk names to include (empty = all physical disks).
+    /// Volumes to include, for throughput and active time alike: whole disks, partitions,
+    /// `/dev/mapper/` names or mount points (empty = all physical disks).
     pub disk_include: Vec<String>,
     /// `net`: interface-name prefixes to leave out (the same list and matching as
     /// `network.skip_interface_prefixes` for broadcasting: case-sensitive, `lo` matches `lo0`

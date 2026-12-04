@@ -454,6 +454,11 @@ void main() {
       find.descendant(of: gpu, matching: find.text('VRAM')),
       findsOneWidget,
     );
+    // Hiding the GPU tile gives gpu2 its own tile back.
+    h.config.setSlotVisible('gpu', false);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.byKey(const ValueKey('tile-a-gpu')), findsNothing);
+    expect(find.byKey(const ValueKey('tile-a-gpu2')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
