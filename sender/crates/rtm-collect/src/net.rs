@@ -4,6 +4,11 @@
 //! matched like `rtm_net`'s broadcast selection, see `skip_interface`) are skipped, otherwise
 //! container traffic would be counted twice. Counters are differenced against our own
 //! baseline: a newly appearing interface contributes 0 on its first tick.
+//!
+//! `detail.util_pct` is the network utilization the way Task Manager computes it per adapter:
+//! (received + sent bits/s) / link speed, capped at 100, for the busiest interface whose link
+//! speed the OS reports (Linux: `/sys/class/net/*/speed`, Windows: the adapter's link speed).
+//! It is left out when no counted interface reports a link speed (e.g. most Wi-Fi on Linux).
 
 use crate::util::{detail, mbps, num, round, Hold, Stopwatch, MIN_WINDOW};
 use crate::Collector;
@@ -44,24 +49,45 @@ impl NetCollector {
             clock: Stopwatch::new(),
             hold: Hold::new(),
         };
-        me.prev = me.totals();
+        me.prev = me.counters();
         Some(me)
     }
 
-    fn totals(&self) -> HashMap<String, (u64, u64)> {
+    fn counters(&self) -> HashMap<String, (u64, u64)> {
+        self.totals()
+            .into_iter()
+            .map(|(k, (r, t, _))| (k, (r, t)))
+            .collect()
+    }
+
+    /// name -> (received, transmitted, link speed in bits/s if known).
+    fn totals(&self) -> HashMap<String, (u64, u64, Option<u64>)> {
         self.nets
             .iter()
             .filter_map(|(name, data)| {
                 let name = name.to_string_lossy();
                 (!skip_interface(&name, &self.skip)).then(|| {
+                    let speed = data
+                        .receive_link_speed()
+                        .max(data.transmit_link_speed())
+                        .filter(|&s| s > 0);
                     (
                         name.into_owned(),
-                        (data.total_received(), data.total_transmitted()),
+                        (data.total_received(), data.total_transmitted(), speed),
                     )
                 })
             })
             .collect()
     }
+}
+
+/// Utilization in % of one interface that moved `bytes` (both directions) in `secs` over a
+/// link of `speed_bps` bits/s, capped at 100.
+pub(crate) fn utilization(bytes: u64, secs: f64, speed_bps: u64) -> f64 {
+    if secs <= 0.0 || speed_bps == 0 {
+        return 0.0;
+    }
+    (bytes as f64 * 8.0 / secs / speed_bps as f64 * 100.0).clamp(0.0, 100.0)
 }
 
 impl Collector for NetCollector {
@@ -80,18 +106,30 @@ impl Collector for NetCollector {
         let secs = self.clock.lap(dt);
         let totals = self.totals();
         let (mut rx, mut tx) = (0u64, 0u64);
-        for (k, (r, t)) in &totals {
+        let mut util: Option<f64> = None;
+        for (k, (r, t, speed)) in &totals {
             if let Some((pr, pt)) = self.prev.get(k) {
-                rx += r.saturating_sub(*pr);
-                tx += t.saturating_sub(*pt);
+                let (dr, dt) = (r.saturating_sub(*pr), t.saturating_sub(*pt));
+                rx += dr;
+                tx += dt;
+                if let Some(s) = speed {
+                    let u = utilization(dr + dt, secs, *s);
+                    util = Some(util.map_or(u, |m: f64| m.max(u)));
+                }
             }
         }
-        self.prev = totals;
+        self.prev = totals
+            .into_iter()
+            .map(|(k, (r, t, _))| (k, (r, t)))
+            .collect();
         let rx = round(mbps(rx, secs), 3);
         let tx = round(mbps(tx, secs), 3);
         let mut d = detail();
         d.insert("rx_mbps".into(), num(rx));
         d.insert("tx_mbps".into(), num(tx));
+        if let Some(u) = util {
+            d.insert("util_pct".into(), num(round(u, 1)));
+        }
         let m = Metric::rate_mbps("NET", Some(round(rx + tx, 3))).with_detail(d);
         self.hold.store(now, m.clone());
         Some(m)
@@ -134,5 +172,18 @@ mod tests {
         assert!(!skip_interface("docker0", &custom));
         assert!(skip_interface("lo", &[]));
         assert!(skip_interface("Loopback Pseudo-Interface 1", &[]));
+    }
+
+    #[test]
+    fn utilization_of_a_link() {
+        // 1 Gbit/s link, 62.5 MB in 1 s both ways together = 500 Mbit/s = 50 %.
+        assert_eq!(utilization(62_500_000, 1.0, 1_000_000_000), 50.0);
+        assert_eq!(
+            utilization(1_000_000_000, 1.0, 1_000_000_000),
+            100.0,
+            "capped"
+        );
+        assert_eq!(utilization(5, 0.0, 1_000), 0.0);
+        assert_eq!(utilization(5, 1.0, 0), 0.0);
     }
 }

@@ -1,4 +1,5 @@
-//! `disk`: read + write throughput in MB/s summed over physical disks.
+//! `disk`: read + write throughput in MB/s summed over physical disks, plus
+//! `detail.active_pct`, the active time of the busiest physical disk (see `disk_active`).
 //!
 //! sysinfo lists mounted filesystems. We drop pseudo / virtual filesystems, dedupe by device
 //! name (bind mounts and btrfs subvolumes show the same device several times; on Windows,
@@ -8,10 +9,10 @@
 //! after a disk is hot-plugged) is 0, never a spike; deltas use `saturating_sub` so a counter
 //! reset can never yield a negative rate.
 
+use crate::disk_active::ActiveTime;
 use crate::util::{detail, mbps, num, round, Hold, Stopwatch, MIN_WINDOW};
 use crate::Collector;
 use rtm_protocol::Metric;
-use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 use sysinfo::{Disk, DiskRefreshKind, Disks};
@@ -39,10 +40,6 @@ const PSEUDO_FS: &[&str] = &[
     "zram",
 ];
 
-/// Most per-disk entries put in `detail.disks` (busiest first, then by name) so a host with
-/// many disks stays under the 1200-byte packet target. The `v` total covers every disk.
-const MAX_DETAIL_DISKS: usize = 4;
-
 pub struct DiskCollector {
     disks: Disks,
     include: Vec<String>,
@@ -53,6 +50,7 @@ pub struct DiskCollector {
     hold: Hold<Metric>,
     /// When the volume list was last enumerated.
     listed: Instant,
+    active: ActiveTime,
 }
 
 /// Windows: how often the volume list is enumerated again. Enumerating asks the mount
@@ -115,6 +113,7 @@ impl DiskCollector {
             clock: Stopwatch::new(),
             hold: Hold::new(),
             listed: Instant::now(),
+            active: ActiveTime::new(include),
         };
         // Baseline the counters so the first real sample has something to diff against.
         let totals = me.totals();
@@ -174,37 +173,23 @@ impl Collector for DiskCollector {
 
         let mut sum_r = 0u64;
         let mut sum_w = 0u64;
-        let mut per: Vec<(String, f64, f64)> = Vec::new();
         for (k, (r, w)) in &totals {
-            let (dr, dw) = match self.prev.get(k) {
-                Some((pr, pw)) => (r.saturating_sub(*pr), w.saturating_sub(*pw)),
-                None => (0, 0),
-            };
-            sum_r += dr;
-            sum_w += dw;
-            per.push((k.clone(), mbps(dr, secs), mbps(dw, secs)));
+            if let Some((pr, pw)) = self.prev.get(k) {
+                sum_r += r.saturating_sub(*pr);
+                sum_w += w.saturating_sub(*pw);
+            }
         }
         self.prev = totals.into_iter().collect();
 
         let read = round(mbps(sum_r, secs), 2);
         let write = round(mbps(sum_w, secs), 2);
 
-        // Busiest first for the cap, then back to name order for a stable display.
-        per.sort_by(|a, b| (b.1 + b.2).total_cmp(&(a.1 + a.2)).then(a.0.cmp(&b.0)));
-        per.truncate(MAX_DETAIL_DISKS);
-        per.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut disks = Map::new();
-        for (k, r, w) in per {
-            let mut e = Map::new();
-            e.insert("read_mbps".into(), num(round(r, 2)));
-            e.insert("write_mbps".into(), num(round(w, 2)));
-            disks.insert(k, Value::Object(e));
-        }
-
         let mut d = detail();
         d.insert("read_mbps".into(), num(read));
         d.insert("write_mbps".into(), num(write));
-        d.insert("disks".into(), Value::Object(disks));
+        if let Some(a) = self.active.sample(secs) {
+            d.insert("active_pct".into(), num(round(a, 1)));
+        }
         let m = Metric::rate_mbps("DISK", Some(round(read + write, 2))).with_detail(d);
         self.hold.store(now, m.clone());
         Some(m)

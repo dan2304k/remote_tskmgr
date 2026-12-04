@@ -31,6 +31,7 @@ class NetController extends ChangeNotifier {
       onAccepted: _onAccepted,
     );
     _netSnapshot = _snapshot();
+    registry.views = config.views;
     config.addListener(_onConfigChanged);
   }
 
@@ -240,6 +241,7 @@ class NetController extends ChangeNotifier {
       '${config.udpPort}|${config.tcpEnabled}|${config.tcpPort}';
 
   void _onConfigChanged() {
+    if (!_disposed) registry.views = config.views;
     if (_disposed || _snapshot() == _netSnapshot) return;
     _debounce?.cancel();
     _debounce = Timer(restartDebounce, () {

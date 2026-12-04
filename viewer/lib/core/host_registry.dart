@@ -4,6 +4,7 @@ import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 
+import 'metric_views.dart';
 import 'packet.dart';
 
 enum HostStatus { live, stale, offline }
@@ -101,8 +102,63 @@ class HostState {
   DateTime lastSeen;
   HostStatus status = HostStatus.live;
 
-  /// One ring per metric key; created on first sight. 120 samples.
+  /// One ring per metric key; created on first sight. 120 samples. Derived series
+  /// (`disk#active`, ... see metric_views.dart) have rings here too; use [ring] to get
+  /// the one the current [views] show for a metric.
   final Map<String, RingBuffer> history = {};
+
+  /// The views (disk / net mode, combined GPUs) [metrics] and [ring] follow. Set by
+  /// [HostRegistry.views].
+  MetricViews views = const MetricViews();
+
+  /// Remembers static detail values (totals, names) senders repeat only every 30 s.
+  final StaticDetailCache _staticDetail = StaticDetailCache();
+
+  /// [latest]'s metrics with the static detail cache applied, and the derived series of
+  /// that packet, as of the packet they were computed for.
+  Packet? _mergedFor;
+  Map<String, Metric> _merged = const {};
+  Map<String, Metric> _derived = const {};
+
+  void _setMerged(Packet p, Map<String, Metric> merged) {
+    _mergedFor = p;
+    _merged = merged;
+    _derived = deriveSeries(merged);
+  }
+
+  /// The latest metrics as the current [views] show them, in the sender's order: `disk`
+  /// and `net` in the chosen unit, and with combined GPUs one `gpu` metric (mean
+  /// utilization) instead of `gpu`, `gpu2`, ... Static detail values the sender left
+  /// out of this packet are filled in from earlier packets.
+  Map<String, Metric> get metrics {
+    final fresh = identical(_mergedFor, latest);
+    final base = fresh ? _merged : latest.metrics;
+    final derived = fresh ? _derived : const <String, Metric>{};
+    final combined = views.combineGpus && derived.containsKey(kGpuAllSeries);
+    return {
+      for (final e in base.entries)
+        if (!(combined && isExtraGpuKey(e.key)))
+          e.key: derived[seriesKey(e.key)] ?? e.value,
+    };
+  }
+
+  /// The history key the current [views] show for metric [key]: [key], or a derived
+  /// series when the latest packet produced it.
+  String seriesKey(String key) {
+    final derived = identical(_mergedFor, latest) ? _derived : const {};
+    return views.seriesFor(key, derived.containsKey);
+  }
+
+  /// The history ring shown for metric [key] under the current [views].
+  RingBuffer? ring(String key) => history[seriesKey(key)];
+
+  /// Whether metric [key] is folded into another one by the current [views] (`gpu2`,
+  /// `gpu3`, ... while GPUs are combined), so it gets no tile of its own.
+  bool isFolded(String key) =>
+      views.combineGpus &&
+      isExtraGpuKey(key) &&
+      identical(_mergedFor, latest) &&
+      _derived.containsKey(kGpuAllSeries);
 
   /// Source address string of the last packet, for diagnostics ("192.168.1.10:51234 udp").
   String? lastSource;
@@ -170,6 +226,10 @@ class HostState {
       metricLastSeen.remove(k);
       history.remove(k);
     }
+    // Derived series go with their metric.
+    history.removeWhere(
+      (k, _) => k.contains('#') && !metricLastSeen.containsKey(baseKeyOf(k)),
+    );
   }
 
   /// Status implied by the clock alone.
@@ -198,6 +258,22 @@ class HostRegistry extends ChangeNotifier {
   final Map<String, HostState> hosts = {};
   final ListQueue<DateTime> _recent = ListQueue();
   DateTime? _firstAccepted;
+
+  MetricViews _views = const MetricViews();
+
+  /// The views every host's [HostState.metrics] follow (disk / net mode, combined GPUs).
+  /// Setting a different value re-renders every host; histories are kept, so the new
+  /// view shows its full sparkline at once.
+  MetricViews get views => _views;
+  set views(MetricViews v) {
+    if (v == _views) return;
+    _views = v;
+    for (final h in hosts.values) {
+      h.views = v;
+      h.notifyChanged();
+    }
+    notifyListeners();
+  }
 
   /// Packets dropped as duplicates / out of order since start (diagnostics).
   int droppedOutOfOrder = 0;
@@ -241,7 +317,7 @@ class HostRegistry extends ChangeNotifier {
         rejectedHosts++;
         return false;
       }
-      state = HostState(id: p.id, latest: p, lastSeen: now);
+      state = HostState(id: p.id, latest: p, lastSeen: now)..views = _views;
       hosts[p.id] = state;
       structural = true;
     } else {
@@ -267,6 +343,10 @@ class HostRegistry extends ChangeNotifier {
       }
       state.history.putIfAbsent(key, () => RingBuffer(kHistoryLength)).add(m.v);
       state.metricLastSeen[key] = now;
+    });
+    state._setMerged(p, state._staticDetail.apply(p.metrics, now));
+    state._derived.forEach((key, m) {
+      state.history.putIfAbsent(key, () => RingBuffer(kHistoryLength)).add(m.v);
     });
     state._recentAtTick = state.recentMetricKeys(now);
     _firstAccepted ??= now;

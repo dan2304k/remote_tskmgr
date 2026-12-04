@@ -118,7 +118,7 @@ int peakWindowSamples(double holdSeconds, Duration interval) {
 
 /// The held peak of metric [key] on [host], or null when off / no samples.
 double? peakFor(HostState host, String key, double holdSeconds) =>
-    peakOf(host.history[key], peakWindowSamples(holdSeconds, host.interval));
+    peakOf(host.ring(key), peakWindowSamples(holdSeconds, host.interval));
 
 /// Mean of the non-null samples among the newest [n] samples of [ring] (all of them
 /// if the ring holds fewer). Null only when that window has no non-null sample (or the
@@ -168,7 +168,7 @@ int smoothingSamples(int windowMs, Duration interval) {
 /// [kNullHoldSamples] samples) and only all-null windows show as null. Peaks and line
 /// graphs use raw samples, not this.
 double? displayValue(HostState host, String key, double? raw, int windowMs) {
-  final ring = host.history[key];
+  final ring = host.ring(key);
   final n = smoothingSamples(windowMs, host.interval);
   if (n <= 1) return raw ?? lastNonNull(ring, kNullHoldSamples);
   return smoothedValue(ring, n) ?? raw;

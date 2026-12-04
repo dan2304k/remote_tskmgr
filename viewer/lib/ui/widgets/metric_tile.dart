@@ -1,8 +1,11 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:provider/provider.dart';
 
 import '../../config/display_config.dart';
 import '../../core/host_registry.dart';
+import '../../core/metric_views.dart';
 import '../../core/packet.dart';
 import '../format.dart';
 import '../theme.dart';
@@ -13,6 +16,31 @@ import 'line_graph.dart';
 import 'number_tile.dart';
 import 'sparkline.dart';
 import 'value_follower.dart';
+
+/// Makes a disk or network tile tappable: a tap switches that metric to its next view
+/// (disk: MB/s -> active %; network: MB/s -> Mbps -> utilization %) on every host. Other
+/// metrics are returned as they are, so their taps still reach the card.
+class ViewCycleTap extends StatelessWidget {
+  const ViewCycleTap({super.key, required this.metricKey, required this.child});
+
+  final String metricKey;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!hasAlternateViews(metricKey)) return child;
+    return GestureDetector(
+      key: ValueKey('cycle-$metricKey'),
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        if (context.read<DisplayConfig>().cycleView(metricKey)) {
+          HapticFeedback.selectionClick();
+        }
+      },
+      child: child,
+    );
+  }
+}
 
 /// Renders one [MetricSlot] of one host in the slot's [TileStyle]. A slot the host does
 /// not report becomes a dimmed placeholder of the same footprint so cards line up.
@@ -52,10 +80,10 @@ class MetricTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final m = host.latest.metrics[slot.key];
+    final m = host.metrics[slot.key];
     final st = style ?? slot.style;
     if (m == null) return _placeholder(context, st);
-    final ring = host.history[slot.key];
+    final ring = host.ring(slot.key);
     final max = resolveMax(m, ring);
     final target = displayValue(host, slot.key, m.v, smoothingWindowMs);
     final peak = peakFor(host, slot.key, peakHoldSeconds);
@@ -289,7 +317,7 @@ class MetricBarRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final m = host.latest.metrics[slot.key];
+    final m = host.metrics[slot.key];
     if (m == null) {
       return Opacity(
         key: ValueKey('missing-${slot.key}'),
@@ -304,7 +332,7 @@ class MetricBarRow extends StatelessWidget {
       );
     }
     final c = RtmColors.of(context);
-    final max = resolveMax(m, host.history[slot.key]);
+    final max = resolveMax(m, host.ring(slot.key));
     final peak = peakFor(host, slot.key, peakHoldSeconds);
     return ValueFollower(
       target: displayValue(host, slot.key, m.v, smoothingWindowMs),
@@ -356,7 +384,7 @@ class MetricLineGraph extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final m = host.latest.metrics[slot.key];
+    final m = host.metrics[slot.key];
     if (m == null) {
       return Opacity(
         key: ValueKey('missing-${slot.key}'),
@@ -371,7 +399,7 @@ class MetricLineGraph extends StatelessWidget {
       );
     }
     final c = RtmColors.of(context);
-    final ring = host.history[slot.key];
+    final ring = host.ring(slot.key);
     final values = ring?.values.toList(growable: false) ?? const <double?>[];
     final peak = peakFor(host, slot.key, peakHoldSeconds);
     final target = displayValue(host, slot.key, m.v, smoothingWindowMs);

@@ -647,6 +647,17 @@ fn viewer_section_defaults_and_validation() {
     assert!(c.viewer.enabled && !c.viewer.tcp);
     assert_eq!(c.viewer.port, 48001);
     assert_eq!(Config::from_toml(&c.to_toml_string().unwrap()).unwrap(), c);
+    assert_eq!(c.viewer.disk_view, "throughput");
+    assert_eq!(c.viewer.net_view, "mbytes");
+    assert!(!c.viewer.combine_gpus);
+    let t = default_template("x");
+    assert!(t.contains("disk_view = \"throughput\"") && t.contains("combine_gpus = false"));
+    let mut views = c.clone();
+    views.viewer.net_view = "bits".into();
+    assert!(views.validate().is_err(), "unknown net_view");
+    views.viewer.net_view = "utilization".into();
+    views.viewer.disk_view = "active".into();
+    assert!(views.validate().is_ok());
     let mut bad = c;
     bad.viewer.port = 0;
     assert!(bad

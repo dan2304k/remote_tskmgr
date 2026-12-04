@@ -2,6 +2,7 @@
 //! Mirrors the phone viewer's rules (PROTOCOL.md "Host lifecycle"). Time is passed in.
 
 use crate::intake::{clean, displayable_metrics};
+use crate::views::{self, derive_series, StaticDetail, Views};
 use rtm_protocol::{Metric, Packet};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -38,10 +39,14 @@ pub struct Host {
     pub name: String,
     pub os: String,
     pub interval_ms: u64,
-    /// Metrics of the latest packet in packet order (invalid keys dropped).
+    /// Metrics of the latest packet in packet order (invalid keys dropped), with static
+    /// detail values the packet left out filled in from earlier packets.
     pub metrics: Vec<(String, Metric)>,
-    /// Oldest first; `None` where the sender had no value.
+    /// The derived series of the latest packet (`disk#active`, ... see `views`).
+    pub derived: Vec<(String, Metric)>,
+    /// Oldest first; `None` where the sender had no value. Derived series included.
     pub history: HashMap<String, VecDeque<Option<f64>>>,
+    static_detail: StaticDetail,
     metric_seen: HashMap<String, Instant>,
     pub last_seen: Instant,
     pub seq: u64,
@@ -96,6 +101,32 @@ impl Host {
         out.extend(extra.into_iter().map(|(k, _)| (k.clone(), None)));
         out
     }
+    /// The history key `views` show for metric `key`.
+    pub fn series_key<'a>(&self, key: &'a str, views: &Views) -> &'a str {
+        views.series_for(key, |s| self.derived.iter().any(|(k, _)| k == s))
+    }
+
+    /// [`Host::shown_metrics`] as `views` show them: `disk` / `net` in the chosen unit, and
+    /// with combined GPUs one `gpu` (mean utilization) instead of `gpu`, `gpu2`, ... The key
+    /// stays the metric key; use [`Host::series_key`] for its history.
+    pub fn shown_with(&self, views: &Views) -> Vec<(String, Option<Metric>)> {
+        let combined = views.combine_gpus && self.derived.iter().any(|(k, _)| k == views::GPU_ALL);
+        self.shown_metrics()
+            .into_iter()
+            .filter(|(k, _)| !(combined && views::is_extra_gpu(k)))
+            .map(|(k, m)| {
+                let s = self.series_key(&k, views);
+                let m = m.map(|m| {
+                    self.derived
+                        .iter()
+                        .find(|(d, _)| d == s)
+                        .map_or(m, |(_, d)| d.clone())
+                });
+                (k, m)
+            })
+            .collect()
+    }
+
     /// Largest sample in the history (auto-scaling for `max: null`).
     pub fn history_max(&self, key: &str) -> Option<f64> {
         self.history
@@ -133,7 +164,7 @@ impl Registry {
     pub fn ingest_with(
         &mut self,
         p: &Packet,
-        metrics: Vec<(String, Metric)>,
+        mut metrics: Vec<(String, Metric)>,
         source: &str,
         local: bool,
         now: Instant,
@@ -154,7 +185,9 @@ impl Registry {
             os: String::new(),
             interval_ms: p.interval_ms,
             metrics: vec![],
+            derived: vec![],
             history: HashMap::new(),
+            static_detail: StaticDetail::default(),
             metric_seen: HashMap::new(),
             last_seen: now,
             seq: 0,
@@ -180,13 +213,24 @@ impl Registry {
             ring.push_back(m.v);
             h.metric_seen.insert(k.clone(), now);
         }
-        // Forget keys not reported for 10 metric windows.
+        h.static_detail.apply(&mut metrics, now);
+        let derived = derive_series(&metrics);
+        for (k, m) in &derived {
+            let ring = h.history.entry(k.clone()).or_default();
+            if ring.len() == HISTORY_LEN {
+                ring.pop_front();
+            }
+            ring.push_back(m.v);
+        }
+        // Forget keys not reported for 10 metric windows (derived series with their metric).
         let cutoff = h.metric_window() * 10;
         h.metric_seen
             .retain(|_, t| now.saturating_duration_since(*t) <= cutoff);
         let seen = &h.metric_seen;
-        h.history.retain(|k, _| seen.contains_key(k));
+        h.history
+            .retain(|k, _| seen.contains_key(views::base_key(k)));
         h.metrics = metrics;
+        h.derived = derived;
         true
     }
 
@@ -270,6 +314,43 @@ mod tests {
             p.set_metric(k, Metric::percent(&k.to_uppercase(), *v));
         }
         p
+    }
+
+    #[test]
+    fn views_switch_without_losing_history() {
+        use crate::views::{DiskView, Views};
+        use rtm_protocol::serde_json::json;
+        let t = Instant::now();
+        let mut r = Registry::default();
+        for i in 1..=3u64 {
+            let mut p = pkt(
+                "a",
+                i,
+                10_000 + i * 1000,
+                &[("gpu", Some(60.0)), ("gpu2", Some(20.0))],
+            );
+            let mut disk = Metric::rate_mbps("DISK", Some(i as f64));
+            disk.detail = json!({"active_pct": i as f64 * 10.0}).as_object().cloned();
+            p.set_metric("disk", disk);
+            assert!(r.ingest(&p, "x", false, t));
+        }
+        let h = r.get("a").unwrap();
+        let plain = Views::default();
+        let keys: Vec<String> = h.shown_with(&plain).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, ["gpu", "gpu2", "disk"]);
+        let v = Views {
+            disk: DiskView::Active,
+            combine_gpus: true,
+            ..Views::default()
+        };
+        let shown = h.shown_with(&v);
+        let keys: Vec<&str> = shown.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["gpu", "disk"], "gpu2 folded into gpu");
+        assert_eq!(shown[0].1.as_ref().unwrap().v, Some(40.0));
+        assert_eq!(shown[1].1.as_ref().unwrap().unit, "%");
+        let series = h.series_key("disk", &v);
+        let hist: Vec<Option<f64>> = h.history[series].iter().copied().collect();
+        assert_eq!(hist, [Some(10.0), Some(20.0), Some(30.0)]);
     }
 
     #[test]

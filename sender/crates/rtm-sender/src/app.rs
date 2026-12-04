@@ -112,6 +112,14 @@ pub fn build_packet(meta: &Meta, seq: u64, ts: u64, mut metrics: Vec<(String, Me
     if meta.privacy {
         crate::privacy::anonymise(&mut metrics);
     }
+    // Needed by `anonymise` only.
+    for (_, m) in metrics.iter_mut() {
+        if let Some(d) = m.detail.as_mut() {
+            for k in rtm_collect::gpu::PACKET_ONLY_KEYS {
+                d.remove(*k);
+            }
+        }
+    }
     let mut p = Packet {
         v: PROTOCOL_VERSION,
         id: meta.id.clone(),
@@ -419,6 +427,8 @@ struct State {
     local: Option<LocalSink>,
     /// When a slow sample was last logged.
     slow_logged: Option<Instant>,
+    /// Static detail values (totals, names) go out only every `SLOW_EVERY` or on change.
+    slow_detail: rtm_collect::SlowDetail,
 }
 
 impl State {
@@ -448,6 +458,7 @@ impl State {
             status: None,
             local: None,
             slow_logged: None,
+            slow_detail: rtm_collect::SlowDetail::new(),
         })
     }
 
@@ -507,6 +518,8 @@ impl State {
         }
         self.meta = Meta::from_config(&new);
         self.cfg = new;
+        // Anything may have changed (names with privacy, the collector set): send it all again.
+        self.slow_detail = rtm_collect::SlowDetail::new();
         ch.interval
     }
 
@@ -514,7 +527,7 @@ impl State {
         let now = Instant::now();
         let dt = now.duration_since(self.last_sample);
         self.last_sample = now;
-        let metrics = self.collectors.sample_all(dt);
+        let mut metrics = self.collectors.sample_all(dt);
         let spent: Duration = self.collectors.last_walls().map(|(_, w)| w).sum();
         if spent >= SLOW_SAMPLE
             && self
@@ -538,6 +551,7 @@ impl State {
             // not advance and the first packet after resuming follows the last one sent.
             return;
         }
+        self.slow_detail.apply(now, &mut metrics);
         let packet = build_packet(&self.meta, self.seq, self.ts.next(), metrics);
         self.seq += 1;
         if let Some(local) = &self.local {
@@ -710,8 +724,10 @@ mod tests {
     fn huge() -> Vec<(String, Metric)> {
         use rtm_protocol::serde_json::{json, Map, Value};
         let obj = |v: Value| -> Map<String, Value> { v.as_object().unwrap().clone() };
-        let usages: Vec<f64> = (0..128).map(|i| f64::from((i * 37) % 101) + 0.5).collect();
-        let mut cpu: Map<String, Value> = rtm_collect::cores_detail(&usages).into_iter().collect();
+        // A custom collector may still send big lists (the built-in ones no longer do).
+        let usages: Vec<f64> = (0..16).map(|i| f64::from((i * 37) % 101) + 0.5).collect();
+        let mut cpu: Map<String, Value> = Map::new();
+        cpu.insert("cores".into(), json!(usages));
         cpu.insert("freq_mhz".into(), json!(4895));
         cpu.insert("temp_c".into(), json!(88.0));
         cpu.insert("load1".into(), json!(123.45));
@@ -768,7 +784,10 @@ mod tests {
         let len = p.to_json().unwrap().len();
         assert!(len <= PACKET_WARN_BYTES, "{len} bytes");
         assert!(p.verify("secret"), "signed after trimming");
-        assert_eq!(p.metrics["cpu"]["detail"]["cores_n"], 128);
+        assert_eq!(
+            p.metrics["cpu"]["detail"]["freq_mhz"], 4895,
+            "scalars survive"
+        );
     }
 
     #[test]

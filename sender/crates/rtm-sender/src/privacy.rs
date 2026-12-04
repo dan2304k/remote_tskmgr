@@ -83,9 +83,7 @@ mod tests {
     }
 
     fn sample() -> Vec<(String, Metric)> {
-        let cores = rtm_collect::cores_detail(&[10.0, 20.0, 30.0]);
-        let mut cpu = obj(json!({"freq_mhz": 4000, "temp_c": 55.0}));
-        cpu.extend(cores);
+        let cpu = obj(json!({"freq_mhz": 4000, "temp_c": 55.0, "cores": [10.0, 20.0, 30.0]}));
         vec![
             (
                 "cpu".into(),

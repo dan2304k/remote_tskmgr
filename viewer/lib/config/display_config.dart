@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart' show ThemeMode;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../core/metric_views.dart';
 import '../core/packet.dart' show isValidMetricKey;
 
 /// Per-slot look (used by [CardLayout.custom]). [barTile] is a dial-sized tile with the
@@ -130,6 +131,41 @@ class DisplayConfig extends ChangeNotifier {
   int _smoothingWindowMs = kDefaultSmoothingWindowMs;
   bool _smoothAnimation = true;
   final List<String> _hostOrder = [];
+  MetricViews _views = const MetricViews();
+
+  /// Disk / network units and GPU combining, as one value for [HostRegistry.views].
+  MetricViews get views => _views;
+
+  /// How the `disk` metric is shown (throughput or active time).
+  DiskView get diskView => _views.disk;
+  set diskView(DiskView v) =>
+      _set(_views.disk != v, () => _views = _views.copyWith(disk: v));
+
+  /// How the `net` metric is shown (MB/s, Mbps or utilization).
+  NetView get netView => _views.net;
+  set netView(NetView v) =>
+      _set(_views.net != v, () => _views = _views.copyWith(net: v));
+
+  /// Show a host's GPUs (`gpu`, `gpu2`, ...) as one combined `gpu` item.
+  bool get combineGpus => _views.combineGpus;
+  set combineGpus(bool v) => _set(
+    _views.combineGpus != v,
+    () => _views = _views.copyWith(combineGpus: v),
+  );
+
+  /// Switches metric [key] to its next view (tapping a disk or network tile). Returns
+  /// false for a key with a single view.
+  bool cycleView(String key) {
+    switch (key) {
+      case 'disk':
+        diskView = diskView.next;
+      case 'net':
+        netView = netView.next;
+      default:
+        return false;
+    }
+    return true;
+  }
 
   bool get showDetails => _showDetails;
   set showDetails(bool v) => _set(_showDetails != v, () => _showDetails = v);
@@ -262,6 +298,9 @@ class DisplayConfig extends ChangeNotifier {
     'smoothingWindowMs': _smoothingWindowMs,
     'smoothAnimation': _smoothAnimation,
     'hostOrder': [..._hostOrder],
+    'diskView': _views.disk.name,
+    'netView': _views.net.name,
+    'combineGpus': _views.combineGpus,
     kSlotsMigratedV2Key: true,
     kSparklinesDefaultOnKey: true,
   };
@@ -375,6 +414,7 @@ class DisplayConfig extends ChangeNotifier {
     _smoothingWindowMs = kDefaultSmoothingWindowMs;
     _smoothAnimation = true;
     _hostOrder.clear();
+    _views = const MetricViews();
   }
 
   /// Tolerant: missing or wrongly typed fields keep their defaults. Returns true when a
@@ -456,6 +496,12 @@ class DisplayConfig extends ChangeNotifier {
     }
     final smoothAnim = json['smoothAnimation'];
     if (smoothAnim is bool) _smoothAnimation = smoothAnim;
+    final combine = json['combineGpus'];
+    _views = MetricViews(
+      disk: _enumByName(DiskView.values, json['diskView']) ?? _views.disk,
+      net: _enumByName(NetView.values, json['netView']) ?? _views.net,
+      combineGpus: combine is bool ? combine : _views.combineGpus,
+    );
     return migrated;
   }
 }

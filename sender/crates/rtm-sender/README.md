@@ -83,8 +83,7 @@ is none.
   the timestamps run ahead of the clock until it catches up; keep the clock synced (NTP).
 * **`general.privacy = true`** (Settings → General → "Hide device names in packets"; default
   `false`) leaves device names out of packets: GPU adapter names become `GPU #N` (N = the
-  detected adapter index) and Windows adapter LUIDs are dropped, disk names become `disk0`,
-  `disk1`, …, sensor names `sensor0`, `sensor1`, …. Values and the per-core CPU arrays are
+  detected adapter index), sensor names become `sensor0`, `sensor1`, …. Values are
   unchanged. The host name is not affected: set `general.host_name` for that.
 
 ### Single instance
@@ -292,11 +291,13 @@ gpu_adapter = "auto"     # or "#1", or part of the adapter name such as "R9700"
   `device/product_name` when present, otherwise from the PCI vendor and device ids. VRAM
   comes from `device/mem_info_vram_total`.
 
-To see what was detected and chosen, run `rtm-sender --once` and look at `metrics.gpu.detail`:
-`name` and `adapter_index` give the reported adapter. When it is the only GPU reported,
-`adapters` maps `"#N"` to `name`, `vram_total_mb`, the per-adapter load and
-`chosen: true|false`. On Windows it also shows `adapter` (the LUID) and `selected_by`
-(`gpu_adapter`, `largest_vram`, or a fallback heuristic).
+Packets carry only the reported adapter's `name` (and VRAM, temperature, clock). To see what
+was detected and why an adapter was chosen, run `rtm-sender -v` (or `--once -v`): each GPU
+logs a `gpu selection` line at debug level whenever the choice changes, with `adapter_index`,
+`backend`, every detected adapter and its load (`adapters`), the per-engine loads
+(`engines`, Windows) and, on Windows, `adapter` (the LUID) and `selected_by` (`gpu_adapter`,
+`largest_vram`, or a fallback heuristic). These diagnostics are no longer sent in packets:
+no viewer draws them, and with several GPUs they made the packet larger than one datagram.
 
 ### More than one GPU: `metrics.gpu_extra`
 
@@ -317,9 +318,8 @@ them. The viewer shows each as its own gauge.
   without gaps). No GPU is ever reported twice.
 * Extras need `gpu_backend = "auto"` or `"pdh"`. A forced vendor backend (`nvml`, `amdgpu`,
   `intel`) reports one GPU.
-* With extras, `gpu` leaves out `detail.adapters` and the extras leave out `adapter` and
-  `selected_by`: each GPU's load and VRAM are in its own metric, and the packet has to stay
-  under 1400 bytes. If it is still too large, nested lists such as `engines` go first.
+* The viewers can show a host's GPUs as one combined item (average utilization): the phone
+  app's Settings → Display → **Combine GPUs**, or the checkbox in the viewer window.
 * Settings → Metrics → **Other GPUs** sets it and shows which GPU each `GPUn` will be.
 * With `general.privacy`, the extras' names become `GPU #N` like the primary's.
 
@@ -329,11 +329,13 @@ them. The viewer shows each as its own gauge.
   the busiest engine type on that adapter: 3D, Compute_0/1, Copy, VideoDecode/Encode and so
   on. Each type is summed over processes and capped at 100. This is Task Manager's
   semantics, so a card running only AI/compute work shows its load.
-  `detail.engines` has the per-type numbers for the chosen adapter. An idle GPU reports 0.
+  The per-type numbers are in the `gpu selection` debug log line (`engines`). An idle GPU
+  reports 0.
   A tick whose counter data is invalid repeats the previous value, and only three failed
   queries in a row give an empty value.
 * **AMD on Linux (`amdgpu`):** `gpu_busy_percent` of the chosen card, which includes compute.
-  `detail.adapters` gives every card's `busy`, `vram_used_mb` and `vram_total_mb`.
+  The `gpu selection` debug log line gives every card's `busy`, `vram_used_mb` and
+  `vram_total_mb`.
 * **Linux hybrid laptops (`amdgpu` and `nvml`):** a discrete GPU that powers down when idle
   is not read while its `power/runtime_status` in sysfs says `suspended`, because reading
   it would wake it. It reports 0 with `detail.state = "asleep"`. Once such a GPU has been
@@ -358,6 +360,34 @@ produced a value may be replaced once by the next one, after 5 empty reads. A ba
 has worked is never replaced. Every backend except Intel sysfs repeats its last value for up
 to 3 empty ticks. An explicitly chosen backend never switches, and it reports its own default
 adapter if the target is not one of its own.
+
+### Disk active time and network utilization
+
+Besides throughput, `disk` and `net` carry a percentage the viewers can show instead (tap the
+dial on the phone, click the row in the viewer window):
+
+* **`disk.detail.active_pct`**: active time, as in Task Manager: the share of the interval a
+  physical disk had at least one I/O in flight. With several disks it is the **busiest
+  disk's** active time, not an average and not a sum: one disk pegged at 100 % shows 100 %
+  however many idle disks the host has (an average would hide the bottleneck; the MB/s value
+  is already the total over all disks). Linux reads `io_ticks` from `/proc/diskstats` for
+  whole physical disks (`/sys/block/*` with a `device`; loop, zram, device-mapper and md are
+  left out); Windows reads `\PhysicalDisk(*)\% Idle Time` (active = 100 − idle).
+  `metrics.disk_include` limits it to the disks that hold the listed disks, partitions or
+  volumes (`C:`, `sda1`, `vg-root`, ...).
+* **`net.detail.util_pct`**: utilization, as in Task Manager: (received + sent bits/s) / link
+  speed, capped at 100, for the busiest counted interface. Interfaces whose driver reports no
+  link speed (most Wi-Fi on Linux) are left out; when none reports one, the key is absent and
+  the viewer shows a dash in that view.
+
+### Packet size
+
+The sender keeps packets small (one per interval, one UDP datagram each):
+
+* Per-core CPU figures, the per-disk table and the GPU selection diagnostics are not sent.
+* Static values are sent once, when they change, and then every 30 s: `name`, `total_mb`,
+  `swap_total_mb`, `vram_total_mb`, `max_freq_mhz`. Viewers keep the last value for 90 s, so
+  their detail tables still show them.
 
 ## Tests
 

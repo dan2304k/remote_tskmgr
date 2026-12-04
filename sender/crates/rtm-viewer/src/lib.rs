@@ -15,6 +15,7 @@ pub mod listen;
 pub mod registry;
 #[cfg(feature = "ui")]
 pub mod ui;
+pub mod views;
 
 use intake::Reject;
 use parking_lot::Mutex;

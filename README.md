@@ -97,6 +97,9 @@ adb install -r build/app/outputs/flutter-apk/app-debug.apk
 Open RTM Viewer. With the phone on the same Wi-Fi as the PCs, hosts appear within one interval.
 Nothing to configure. Settings lets you change ports, add a shared secret, switch TCP listening,
 reorder metrics, pick gauge/bar/sparkline/number per metric, and keep the screen awake (on by default).
+Tap a disk dial to switch between MB/s and active time (%), a network dial to cycle MB/s → Mbps →
+utilization (%); Settings → Display also has **Combine GPUs** to show a multi-GPU host's GPUs as one
+dial (average utilization). In the PC's viewer window, click the disk / network row instead.
 
 iOS: `flutter build ios` on a Mac; `NSLocalNetworkUsageDescription` is already set.
 

@@ -21,22 +21,25 @@ use std::time::Duration;
 
 mod cpu;
 mod disk;
+mod disk_active;
 pub mod gpu;
 #[cfg(not(windows))]
 mod load;
 mod mem;
 mod net;
+mod slow;
 mod temp;
 mod uptime;
 mod util;
 
-pub use cpu::{cores_detail, CpuCollector};
+pub use cpu::CpuCollector;
 pub use disk::DiskCollector;
 pub use gpu::{GpuCollector, MAX_EXTRA_GPUS};
 #[cfg(not(windows))]
 pub use load::LoadCollector;
 pub use mem::MemCollector;
 pub use net::NetCollector;
+pub use slow::{SlowDetail, SLOW_EVERY, STATIC_DETAIL_KEYS};
 pub use temp::TempCollector;
 pub use uptime::UptimeCollector;
 pub use util::{cpu_time, CpuTime, Scope};

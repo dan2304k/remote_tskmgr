@@ -41,7 +41,7 @@ class HostDetailScreen extends StatelessWidget {
 
   Widget _build(BuildContext context, DisplayConfig config, HostState host) {
     final peakHold = config.peakHoldSeconds;
-    final metrics = host.latest.metrics;
+    final metrics = host.metrics;
     final landscape =
         MediaQuery.orientationOf(context) == Orientation.landscape;
     final c = RtmColors.of(context);
@@ -92,14 +92,17 @@ class HostDetailScreen extends StatelessWidget {
                       SizedBox(
                         width: w,
                         child: Center(
-                          child: MetricTile(
-                            host: host,
-                            slot: MetricSlot(key: k),
-                            style: TileStyle.gauge,
-                            gaugeSize: math.min(w, 220),
-                            peakHoldSeconds: peakHold,
-                            smoothingWindowMs: config.smoothingWindowMs,
-                            smoothAnimation: config.smoothAnimation,
+                          child: ViewCycleTap(
+                            metricKey: k,
+                            child: MetricTile(
+                              host: host,
+                              slot: MetricSlot(key: k),
+                              style: TileStyle.gauge,
+                              gaugeSize: math.min(w, 220),
+                              peakHoldSeconds: peakHold,
+                              smoothingWindowMs: config.smoothingWindowMs,
+                              smoothAnimation: config.smoothAnimation,
+                            ),
                           ),
                         ),
                       ),
@@ -137,8 +140,8 @@ class HostDetailScreen extends StatelessWidget {
                     const SizedBox(height: 4),
                     Sparkline(
                       key: ValueKey('detail-spark-${e.key}'),
-                      values: host.history[e.key]?.values ?? const <double?>[],
-                      capacity: host.history[e.key]?.capacity ?? 120,
+                      values: host.ring(e.key)?.values ?? const <double?>[],
+                      capacity: host.ring(e.key)?.capacity ?? 120,
                       min: e.value.min,
                       max: graphMax(e.value.max, e.value.unit),
                       color: c.forValue(

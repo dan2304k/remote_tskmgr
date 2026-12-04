@@ -97,7 +97,19 @@ pub struct Viewer {
     pub show_local: bool,
     /// Open the viewer window at launch instead of starting in the tray / settings window.
     pub open_on_start: bool,
+    /// How the disk row is shown: `throughput` (MB/s) or `active` (active time %). A click
+    /// on the row switches it.
+    pub disk_view: String,
+    /// How the network row is shown: `mbytes` (MB/s), `mbits` (Mbps) or `utilization` (%).
+    pub net_view: String,
+    /// Show a host's GPUs as one row (average utilization).
+    pub combine_gpus: bool,
 }
+
+/// Valid `[viewer] disk_view` values.
+pub const DISK_VIEWS: &[&str] = &["throughput", "active"];
+/// Valid `[viewer] net_view` values.
+pub const NET_VIEWS: &[&str] = &["mbytes", "mbits", "utilization"];
 
 impl Default for Viewer {
     fn default() -> Self {
@@ -107,6 +119,9 @@ impl Default for Viewer {
             tcp: true,
             show_local: true,
             open_on_start: false,
+            disk_view: "throughput".into(),
+            net_view: "mbytes".into(),
+            combine_gpus: false,
         }
     }
 }
@@ -285,6 +300,20 @@ impl Config {
         }
         if self.viewer.port == 0 {
             errs.push("viewer.port must not be 0".into());
+        }
+        if !DISK_VIEWS.contains(&self.viewer.disk_view.as_str()) {
+            errs.push(format!(
+                "viewer.disk_view = '{}' (must be one of {})",
+                self.viewer.disk_view,
+                DISK_VIEWS.join(", ")
+            ));
+        }
+        if !NET_VIEWS.contains(&self.viewer.net_view.as_str()) {
+            errs.push(format!(
+                "viewer.net_view = '{}' (must be one of {})",
+                self.viewer.net_view,
+                NET_VIEWS.join(", ")
+            ));
         }
         if let Err(e) = self.broadcast_interfaces() {
             errs.push(e);
@@ -838,6 +867,9 @@ port = 48000
 tcp = true
 show_local = true          # show this PC's own card (no network needed)
 open_on_start = false      # open the viewer window at launch
+disk_view = "throughput"   # throughput (MB/s) | active (active time %); click the row to switch
+net_view = "mbytes"        # mbytes (MB/s) | mbits (Mbps) | utilization (%); click the row to switch
+combine_gpus = false       # show a host's GPUs as one row (average utilization)
 "#
     )
 }

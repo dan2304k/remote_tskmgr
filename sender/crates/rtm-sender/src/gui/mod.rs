@@ -154,6 +154,24 @@ impl Ctl {
         self.save(c)
     }
 
+    /// Persist the viewer window's disk / network views and GPU combining (`[viewer]`).
+    /// Nothing is written when they are unchanged.
+    pub fn save_viewer_views(&self, v: &rtm_viewer::views::Views) -> anyhow::Result<()> {
+        let mut c = self.cfg.read().clone();
+        let (disk, net) = (v.disk.as_str(), v.net.as_str());
+        if c.viewer.disk_view == disk
+            && c.viewer.net_view == net
+            && c.viewer.combine_gpus == v.combine_gpus
+        {
+            return Ok(());
+        }
+        c.viewer.disk_view = disk.into();
+        c.viewer.net_view = net.into();
+        c.viewer.combine_gpus = v.combine_gpus;
+        c.gui.autostart = autostart::is_enabled(); // keep the registration as it is
+        self.save(c)
+    }
+
     pub fn toggle_pause(&self) {
         let p = !self.paused.fetch_xor(true, Ordering::SeqCst);
         let _ = self.control.send(Control::Pause(p));
@@ -496,6 +514,29 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Control::Reload(_))));
         ctl.enable_viewer_listening().unwrap();
         assert!(rx.try_recv().is_err(), "already on: nothing saved");
+        ctl.viewer.stop();
+    }
+
+    #[test]
+    fn viewer_views_save() {
+        use rtm_viewer::views::{DiskView, NetView, Views};
+        let dir = tempfile::tempdir().unwrap();
+        let (ctl, rx) = test_ctl(dir.path());
+        ctl.save_viewer_views(&Views::default()).unwrap();
+        assert!(rx.try_recv().is_err(), "defaults unchanged: nothing saved");
+        let v = Views {
+            disk: DiskView::Active,
+            net: NetView::Utilization,
+            combine_gpus: true,
+        };
+        ctl.save_viewer_views(&v).unwrap();
+        let c = Config::load(&ctl.path).unwrap();
+        assert_eq!(
+            (c.viewer.disk_view.as_str(), c.viewer.net_view.as_str()),
+            ("active", "utilization")
+        );
+        assert!(c.viewer.combine_gpus);
+        assert!(matches!(rx.try_recv(), Ok(Control::Reload(_))));
         ctl.viewer.stop();
     }
 
