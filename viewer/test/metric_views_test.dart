@@ -89,6 +89,44 @@ void main() {
       expect(combineGpus({'gpu': gpu(null), 'gpu2': gpu(null)})!.v, isNull);
     });
 
+    test('GPU memory: used / total, VRAM label, null without figures', () {
+      final d = deriveSeries({
+        'gpu': gpu(60, used: 2000, total: 8000),
+        'gpu2': gpu(20, used: 1000, total: 4000),
+        'gpu3': gpu(5),
+      });
+      expect(d['gpu#mem']!.v, 25);
+      expect(d['gpu#mem']!.label, 'VRAM');
+      expect(d['gpu#mem']!.max, 100);
+      expect(d['gpu2#mem']!.v, 25);
+      expect(d['gpu3#mem']!.v, isNull);
+      expect(d.containsKey('gpu#all#mem'), isTrue);
+      expect(d['gpu#all#mem']!.v, isNull, reason: 'gpu3 has no VRAM figures');
+      final two = deriveSeries({
+        'gpu': gpu(60, used: 2000, total: 8000),
+        'gpu2': gpu(20, used: 2000, total: 2000),
+      });
+      expect(two['gpu#all#mem']!.v, 40, reason: '4000 of 10000 MB');
+    });
+
+    test('GPU series choice with and without combining', () {
+      final all = {
+        'gpu',
+        'gpu#mem',
+        'gpu2#mem',
+        kGpuAllSeries,
+        'gpu#all#mem',
+      }.contains;
+      const mem = MetricViews(gpu: GpuView.memory);
+      expect(mem.seriesFor('gpu', all), 'gpu#mem');
+      expect(mem.seriesFor('gpu2', all), 'gpu2#mem');
+      expect(const MetricViews().seriesFor('gpu2', all), 'gpu2');
+      const both = MetricViews(gpu: GpuView.memory, combineGpus: true);
+      expect(both.seriesFor('gpu', all), 'gpu#all#mem');
+      const combined = MetricViews(combineGpus: true);
+      expect(combined.seriesFor('gpu', all), kGpuAllSeries);
+    });
+
     test('extra GPU keys', () {
       expect(isExtraGpuKey('gpu2'), isTrue);
       expect(isExtraGpuKey('gpu12'), isTrue);
@@ -171,6 +209,38 @@ void main() {
       expect(h.isFolded('gpu2'), isFalse);
     });
 
+    test('GPU secondary is the view not shown', () {
+      reg.ingest(
+        pkt(1, metrics(gpus: {'gpu': gpu(60, used: 2000, total: 8000)})),
+      );
+      final h = reg.hosts['a']!;
+      expect(h.secondary('gpu')!.v, 25);
+      expect(h.secondary('disk'), isNull);
+      reg.views = const MetricViews(gpu: GpuView.memory);
+      expect(h.metrics['gpu']!.v, 25);
+      expect(h.secondary('gpu')!.v, 60);
+      // No VRAM figures: no memory tick.
+      reg.views = const MetricViews();
+      t = t.add(const Duration(seconds: 1));
+      reg.ingest(pkt(2, metrics(gpus: {'gpu': gpu(70)})));
+      expect(h.secondary('gpu'), isNull);
+    });
+
+    test('combined GPU secondary uses the combined series', () {
+      final gpus = {
+        'gpu': gpu(60, used: 2000, total: 8000),
+        'gpu2': gpu(20, used: 1000, total: 4000),
+      };
+      reg.ingest(pkt(1, metrics(gpus: gpus)));
+      final h = reg.hosts['a']!;
+      reg.views = const MetricViews(combineGpus: true);
+      expect(h.metrics['gpu']!.v, 40);
+      expect(h.secondary('gpu')!.v, 25);
+      reg.views = const MetricViews(combineGpus: true, gpu: GpuView.memory);
+      expect(h.metrics['gpu']!.v, 25);
+      expect(h.secondary('gpu')!.v, 40);
+    });
+
     test('static values left out of a packet stay in the detail', () {
       reg.ingest(pkt(1, metrics()));
       t = t.add(const Duration(seconds: 1));
@@ -181,14 +251,15 @@ void main() {
     test('derived series are pruned with their metric', () {
       reg.ingest(pkt(1, metrics()));
       final h = reg.hosts['a']!;
-      expect(h.history.containsKey(kDiskActiveSeries), isTrue);
+      expect(h.seriesHistory.containsKey(kDiskActiveSeries), isTrue);
+      expect(h.history.containsKey(kDiskActiveSeries), isFalse);
       t = t.add(const Duration(seconds: 1));
       reg.ingest(pkt(2, {'cpu': const Metric(v: 1, unit: '%', label: 'CPU')}));
       t = t.add(const Duration(minutes: 5));
       reg.ingest(pkt(3, {'cpu': const Metric(v: 1, unit: '%', label: 'CPU')}));
       reg.tick(t);
       expect(h.history.containsKey('disk'), isFalse);
-      expect(h.history.containsKey(kDiskActiveSeries), isFalse);
+      expect(h.seriesHistory.containsKey(kDiskActiveSeries), isFalse);
     });
   });
 
@@ -207,6 +278,11 @@ void main() {
       c.cycleView('net');
       expect(c.netView, NetView.megabytes);
       expect(c.cycleView('cpu'), isFalse);
+      expect(c.cycleView('gpu2'), isTrue);
+      expect(c.gpuView, GpuView.memory);
+      expect(c.toJson()['gpuView'], 'memory');
+      c.cycleView('gpu');
+      expect(c.gpuView, GpuView.utilization);
       c
         ..diskView = DiskView.active
         ..netView = NetView.utilization

@@ -5,7 +5,7 @@
 use crate::format::{self, Level};
 use crate::listen::ListenStatus;
 use crate::registry::{Host, HostStatus};
-use crate::views::{self, DiskView, NetView, Views};
+use crate::views::{self, DiskView, GpuView, NetView, Views};
 use crate::SharedHub;
 use egui::{Align, Align2, Color32, FontId, Layout, RichText, Sense, Stroke, Vec2};
 use std::collections::HashSet;
@@ -253,7 +253,13 @@ impl Dashboard {
                 for (key, m) in &shown {
                     let series = h.series_key(key, &self.views);
                     let hint = next_view_hint(key, &self.views);
-                    if metric_row(ui, h, key, series, m.as_ref(), hint) && self.views.cycle(key) {
+                    let row = Row {
+                        key,
+                        series: &series,
+                        secondary: h.secondary(key, &self.views),
+                        hint,
+                    };
+                    if metric_row(ui, h, &row, m.as_ref()) && self.views.cycle(key) {
                         views_changed = true;
                     }
                 }
@@ -291,20 +297,37 @@ fn next_view_hint(key: &str, v: &Views) -> &'static str {
             NetView::Megabits => "Click: show Mbps",
             NetView::Utilization => "Click: show utilization %",
         },
+        k if views::is_gpu(k) => match v.gpu.next() {
+            GpuView::Utilization => "Click: show GPU load %",
+            GpuView::Memory => "Click: show GPU memory %",
+        },
         _ => "",
     }
 }
 
-/// One metric as a bar with its history (`series`: the history key the current view shows).
-/// Returns true when a row with alternate views was clicked.
-fn metric_row(
-    ui: &mut egui::Ui,
-    h: &Host,
-    key: &str,
-    series: &str,
-    m: Option<&rtm_protocol::Metric>,
-    hint: &str,
-) -> bool {
+/// What one metric row shows besides the metric itself.
+struct Row<'a> {
+    key: &'a str,
+    /// History series of the chosen view.
+    series: &'a str,
+    /// Second value drawn as a tick on the bar (see `Host::secondary`), same scale.
+    secondary: Option<f64>,
+    /// Tooltip text naming the view a click switches to; empty = not clickable.
+    hint: &'a str,
+}
+
+/// Tick colour of a row's second value: apart from the green / amber / red of the bar.
+const SECONDARY_COLOR: Color32 = Color32::from_rgb(170, 130, 245);
+
+/// One metric as a bar with its history (`row.series`: the history key the current view
+/// shows). Returns true when a row with alternate views was clicked.
+fn metric_row(ui: &mut egui::Ui, h: &Host, row: &Row, m: Option<&rtm_protocol::Metric>) -> bool {
+    let Row {
+        key,
+        series,
+        secondary,
+        hint,
+    } = *row;
     let width = ui.available_width();
     let cyclable = views::has_alternate_views(key) && m.is_some() && !hint.is_empty();
     let sense = if cyclable {
@@ -358,6 +381,20 @@ fn metric_row(
         fill.set_width(bar.width() * f);
         painter.rect_filled(fill, 3.0, color.gamma_multiply(0.55));
     }
+    let tick = rtm_protocol::Metric {
+        v: secondary,
+        ..m.clone()
+    };
+    if let (Some(_), Some(f)) = (secondary, format::fraction(&tick, hist_max)) {
+        let x = bar.left() + bar.width() * f;
+        painter.line_segment(
+            [
+                egui::pos2(x, bar.top() - 2.0),
+                egui::pos2(x, bar.bottom() + 2.0),
+            ],
+            Stroke::new(2.5, SECONDARY_COLOR),
+        );
+    }
     // History over the bar, oldest at the left, same scale as the bar.
     if let Some(hist) = h.history.get(series) {
         let n = crate::registry::HISTORY_LEN as f32;
@@ -389,11 +426,20 @@ fn metric_row(
     }
     if let Some(max) = m.max.or(hist_max) {
         resp.on_hover_text(format!(
-            "{key}: {} (scale {} – {}{}){}{hint}",
+            "{key}: {} (scale {} – {}{}){}{}{hint}",
             format::value(m.v, &m.unit),
             format::number(m.min.unwrap_or(0.0)),
             format::number(max),
             if m.max.is_none() { ", auto" } else { "" },
+            secondary.map_or_else(String::new, |v| format!(
+                "\nViolet tick: {} {}",
+                if m.label.starts_with("VRAM") {
+                    "load"
+                } else {
+                    "memory"
+                },
+                format::value(Some(v), "%")
+            )),
             if hint.is_empty() { "" } else { "\n" },
         ));
     }

@@ -158,16 +158,15 @@ impl Ctl {
     /// Nothing is written when they are unchanged.
     pub fn save_viewer_views(&self, v: &rtm_viewer::views::Views) -> anyhow::Result<()> {
         let mut c = self.cfg.read().clone();
-        let (disk, net) = (v.disk.as_str(), v.net.as_str());
-        if c.viewer.disk_view == disk
-            && c.viewer.net_view == net
-            && c.viewer.combine_gpus == v.combine_gpus
-        {
+        let mut n = c.viewer.clone();
+        n.disk_view = v.disk.as_str().into();
+        n.net_view = v.net.as_str().into();
+        n.gpu_view = v.gpu.as_str().into();
+        n.combine_gpus = v.combine_gpus;
+        if n == c.viewer {
             return Ok(());
         }
-        c.viewer.disk_view = disk.into();
-        c.viewer.net_view = net.into();
-        c.viewer.combine_gpus = v.combine_gpus;
+        c.viewer = n;
         c.gui.autostart = autostart::is_enabled(); // keep the registration as it is
         self.save(c)
     }
@@ -519,7 +518,7 @@ mod tests {
 
     #[test]
     fn viewer_views_save() {
-        use rtm_viewer::views::{DiskView, NetView, Views};
+        use rtm_viewer::views::{DiskView, GpuView, NetView, Views};
         let dir = tempfile::tempdir().unwrap();
         let (ctl, rx) = test_ctl(dir.path());
         ctl.save_viewer_views(&Views::default()).unwrap();
@@ -527,6 +526,7 @@ mod tests {
         let v = Views {
             disk: DiskView::Active,
             net: NetView::Utilization,
+            gpu: GpuView::Memory,
             combine_gpus: true,
         };
         ctl.save_viewer_views(&v).unwrap();
@@ -536,6 +536,7 @@ mod tests {
             ("active", "utilization")
         );
         assert!(c.viewer.combine_gpus);
+        assert_eq!(c.viewer.gpu_view, "memory");
         assert!(matches!(rx.try_recv(), Ok(Control::Reload(_))));
         ctl.viewer.stop();
     }

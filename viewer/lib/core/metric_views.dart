@@ -1,5 +1,6 @@
 // Alternative views of well-known metrics: disk as throughput or active time, network as
-// MB/s, Mbps or utilization, several GPUs combined into one. Every view is derived from
+// MB/s, Mbps or utilization, GPUs as utilization or memory use, several GPUs combined
+// into one. Every view is derived from
 // each packet as it arrives (see HostRegistry.ingest), so switching views is instant and
 // keeps the sparkline history. Agent viewer-core owns this file.
 import 'packet.dart';
@@ -40,38 +41,65 @@ enum NetView {
   NetView get next => values[(index + 1) % values.length];
 }
 
+/// How GPU metrics (`gpu`, `gpu2`, ..., and the combined one) are shown.
+enum GpuView {
+  /// Utilization % (the metric's own value).
+  utilization,
+
+  /// Dedicated memory in use, % of the total (`vram_used_mb` / `vram_total_mb`).
+  memory;
+
+  String get label => switch (this) {
+    utilization => 'Utilization (%)',
+    memory => 'Memory (%)',
+  };
+
+  GpuView get next => values[(index + 1) % values.length];
+}
+
 /// The chosen views. Immutable; compare with ==.
 class MetricViews {
   const MetricViews({
     this.disk = DiskView.throughput,
     this.net = NetView.megabytes,
+    this.gpu = GpuView.utilization,
     this.combineGpus = false,
   });
 
   final DiskView disk;
   final NetView net;
+  final GpuView gpu;
 
   /// Show `gpu`, `gpu2`, `gpu3`, ... as one `gpu` item (mean utilization).
   final bool combineGpus;
 
-  MetricViews copyWith({DiskView? disk, NetView? net, bool? combineGpus}) =>
-      MetricViews(
-        disk: disk ?? this.disk,
-        net: net ?? this.net,
-        combineGpus: combineGpus ?? this.combineGpus,
-      );
+  MetricViews copyWith({
+    DiskView? disk,
+    NetView? net,
+    GpuView? gpu,
+    bool? combineGpus,
+  }) => MetricViews(
+    disk: disk ?? this.disk,
+    net: net ?? this.net,
+    gpu: gpu ?? this.gpu,
+    combineGpus: combineGpus ?? this.combineGpus,
+  );
 
   /// The history series shown for metric [key]: [key] itself, or one of the derived
   /// series ([kDiskActiveSeries], ...). [available] says which derived series exist.
   String seriesFor(String key, bool Function(String series) available) {
+    var base = key;
+    if (key == 'gpu' && combineGpus && available(kGpuAllSeries)) {
+      base = kGpuAllSeries;
+    }
     final String? s = switch (key) {
       'disk' when disk == DiskView.active => kDiskActiveSeries,
       'net' when net == NetView.megabits => kNetMbitSeries,
       'net' when net == NetView.utilization => kNetUtilSeries,
-      'gpu' when combineGpus => kGpuAllSeries,
+      _ when isGpuKey(key) && gpu == GpuView.memory => gpuMemorySeries(base),
       _ => null,
     };
-    return s != null && available(s) ? s : key;
+    return s != null && available(s) ? s : base;
   }
 
   @override
@@ -79,10 +107,11 @@ class MetricViews {
       other is MetricViews &&
       other.disk == disk &&
       other.net == net &&
+      other.gpu == gpu &&
       other.combineGpus == combineGpus;
 
   @override
-  int get hashCode => Object.hash(disk, net, combineGpus);
+  int get hashCode => Object.hash(disk, net, gpu, combineGpus);
 }
 
 /// Derived series keys. `#` keeps them apart from wire metric keys, which cannot hold it.
@@ -91,8 +120,15 @@ const String kNetMbitSeries = 'net#mbit';
 const String kNetUtilSeries = 'net#util';
 const String kGpuAllSeries = 'gpu#all';
 
+/// The GPU memory series of GPU metric or series [gpu] (`gpu2` -> `gpu2#mem`).
+String gpuMemorySeries(String gpu) => '$gpu#mem';
+
 /// Metric keys that have more than one view (tap a tile to cycle).
-bool hasAlternateViews(String key) => key == 'disk' || key == 'net';
+bool hasAlternateViews(String key) =>
+    key == 'disk' || key == 'net' || isGpuKey(key);
+
+/// `gpu`, `gpu2`, `gpu3`, ...
+bool isGpuKey(String key) => key == 'gpu' || isExtraGpuKey(key);
 
 /// Whether [key] names a further GPU: `gpu2`, `gpu3`, ...
 bool isExtraGpuKey(String key) {
@@ -150,7 +186,34 @@ Map<String, Metric> deriveSeries(Map<String, Metric> metrics) {
   }
   final combined = combineGpus(metrics);
   if (combined != null) out[kGpuAllSeries] = combined;
+  for (final e in [
+    ...metrics.entries.where((e) => isGpuKey(e.key)),
+    if (combined != null) MapEntry(kGpuAllSeries, combined),
+  ]) {
+    out[gpuMemorySeries(e.key)] = gpuMemory(e.value);
+  }
   return out;
+}
+
+/// GPU metric [gpu] as its memory use: `vram_used_mb` / `vram_total_mb` in %, labelled
+/// `VRAM` (`VRAM2`, ... for `GPU2`, ...). Null when the sender reports either figure
+/// not (Intel sysfs, or a GPU asleep).
+Metric gpuMemory(Metric gpu) {
+  final used = _num(gpu.detail, 'vram_used_mb');
+  final total = _num(gpu.detail, 'vram_total_mb');
+  final label = gpu.label.startsWith('GPU')
+      ? gpu.label.replaceFirst('GPU', 'VRAM')
+      : 'VRAM';
+  return Metric(
+    v: used != null && total != null && total > 0
+        ? (used / total * 100).clamp(0, 100).toDouble()
+        : null,
+    unit: '%',
+    label: label,
+    min: 0,
+    max: 100,
+    detail: gpu.detail,
+  );
 }
 
 /// `gpu`, `gpu2`, ... as one metric, or null when the packet has fewer than two GPUs.

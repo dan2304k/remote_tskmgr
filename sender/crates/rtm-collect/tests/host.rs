@@ -90,7 +90,7 @@ fn every_collector_sane_on_host() {
 }
 
 #[test]
-fn gpu_metric_has_backend_when_present() {
+fn gpu_metric_sends_no_diagnostics() {
     let mut c = Collectors::new(&cfg(&["gpu"]));
     if c.is_empty() {
         return; // no backend on this host: metric omitted, which is correct.
@@ -99,7 +99,11 @@ fn gpu_metric_has_backend_when_present() {
     let (k, m) = &s[0];
     assert_eq!(k, "gpu");
     check(k, m);
-    assert!(m.detail.as_ref().unwrap().contains_key("backend"));
+    // The backend and the other selection diagnostics are logged, not sent.
+    let d = m.detail.as_ref().unwrap();
+    for gone in rtm_collect::gpu::DIAGNOSTIC_KEYS {
+        assert!(!d.contains_key(*gone), "{gone} is not sent");
+    }
 }
 
 #[test]

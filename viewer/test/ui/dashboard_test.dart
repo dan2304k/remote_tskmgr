@@ -7,6 +7,7 @@ import 'package:rtm_viewer/core/packet.dart';
 import 'package:rtm_viewer/ui/dashboard_screen.dart';
 import 'package:rtm_viewer/ui/host_detail_screen.dart';
 import 'package:rtm_viewer/ui/widgets/host_card.dart';
+import 'package:rtm_viewer/ui/widgets/gauge_arc.dart';
 
 import 'ui_fixtures.dart';
 
@@ -419,8 +420,20 @@ void main() {
         seq: 1,
         intervalMs: 1000,
         metrics: const {
-          'gpu': Metric(v: 60, unit: '%', label: 'GPU', max: 100),
-          'gpu2': Metric(v: 20, unit: '%', label: 'GPU2', max: 100),
+          'gpu': Metric(
+            v: 60,
+            unit: '%',
+            label: 'GPU',
+            max: 100,
+            detail: {'vram_used_mb': 2000, 'vram_total_mb': 8000},
+          ),
+          'gpu2': Metric(
+            v: 20,
+            unit: '%',
+            label: 'GPU2',
+            max: 100,
+            detail: {'vram_used_mb': 1000, 'vram_total_mb': 4000},
+          ),
         },
       ),
     );
@@ -432,6 +445,56 @@ void main() {
     expect(find.byKey(const ValueKey('tile-a-gpu2')), findsNothing);
     final gpu = find.byKey(const ValueKey('tile-a-gpu'));
     expect(find.descendant(of: gpu, matching: find.text('40')), findsOneWidget);
+    // A tap shows memory: (2000 + 1000) of (8000 + 4000) MB = 25 %.
+    await tester.tap(gpu);
+    await tester.pump(const Duration(seconds: 1));
+    expect(h.config.gpuView, GpuView.memory);
+    expect(find.descendant(of: gpu, matching: find.text('25')), findsOneWidget);
+    expect(
+      find.descendant(of: gpu, matching: find.text('VRAM')),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a GPU dial ticks the view it does not show', (tester) async {
+    setScreen(tester, 360, 780);
+    final h = UiHarness();
+    h.config
+      ..smoothAnimation = false
+      ..ensureSlots(['gpu']);
+    h.registry.ingest(
+      Packet(
+        v: 1,
+        id: 'a',
+        host: 'workstation',
+        os: 'windows',
+        ts: DateTime.now().millisecondsSinceEpoch,
+        seq: 1,
+        intervalMs: 1000,
+        metrics: const {
+          'gpu': Metric(
+            v: 60,
+            unit: '%',
+            label: 'GPU',
+            max: 100,
+            detail: {'vram_used_mb': 2000, 'vram_total_mb': 8000},
+          ),
+        },
+      ),
+    );
+    await tester.pumpWidget(h.app());
+    await tester.pump(const Duration(seconds: 1));
+    final gpu = find.byKey(const ValueKey('tile-a-gpu'));
+    GaugeArc dial() => tester.widget<GaugeArc>(
+      find.descendant(of: gpu, matching: find.byType(GaugeArc)),
+    );
+    expect(dial().value, 60);
+    expect(dial().secondary, 25);
+    await tester.tap(gpu);
+    await tester.pump(const Duration(seconds: 1));
+    expect(dial().value, 25);
+    expect(dial().secondary, 60);
     expect(tester.takeException(), isNull);
   });
 }

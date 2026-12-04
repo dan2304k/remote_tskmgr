@@ -146,6 +146,11 @@ class DisplayConfig extends ChangeNotifier {
   set netView(NetView v) =>
       _set(_views.net != v, () => _views = _views.copyWith(net: v));
 
+  /// How GPU metrics are shown (utilization or memory use).
+  GpuView get gpuView => _views.gpu;
+  set gpuView(GpuView v) =>
+      _set(_views.gpu != v, () => _views = _views.copyWith(gpu: v));
+
   /// Show a host's GPUs (`gpu`, `gpu2`, ...) as one combined `gpu` item.
   bool get combineGpus => _views.combineGpus;
   set combineGpus(bool v) => _set(
@@ -153,14 +158,16 @@ class DisplayConfig extends ChangeNotifier {
     () => _views = _views.copyWith(combineGpus: v),
   );
 
-  /// Switches metric [key] to its next view (tapping a disk or network tile). Returns
-  /// false for a key with a single view.
+  /// Switches metric [key] to its next view (tapping a disk, network or GPU tile; one
+  /// GPU view for every GPU). Returns false for a key with a single view.
   bool cycleView(String key) {
     switch (key) {
       case 'disk':
         diskView = diskView.next;
       case 'net':
         netView = netView.next;
+      case _ when isGpuKey(key):
+        gpuView = gpuView.next;
       default:
         return false;
     }
@@ -300,6 +307,7 @@ class DisplayConfig extends ChangeNotifier {
     'hostOrder': [..._hostOrder],
     'diskView': _views.disk.name,
     'netView': _views.net.name,
+    'gpuView': _views.gpu.name,
     'combineGpus': _views.combineGpus,
     kSlotsMigratedV2Key: true,
     kSparklinesDefaultOnKey: true,
@@ -500,6 +508,7 @@ class DisplayConfig extends ChangeNotifier {
     _views = MetricViews(
       disk: _enumByName(DiskView.values, json['diskView']) ?? _views.disk,
       net: _enumByName(NetView.values, json['netView']) ?? _views.net,
+      gpu: _enumByName(GpuView.values, json['gpuView']) ?? _views.gpu,
       combineGpus: combine is bool ? combine : _views.combineGpus,
     );
     return migrated;

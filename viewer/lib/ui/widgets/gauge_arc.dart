@@ -11,7 +11,9 @@ const double _sweep = math.pi * 1.5; // 270°
 /// 270° arc gauge: track + value arc with rounded caps, value centred, label beneath.
 /// [value] null renders a dash over a dimmed track. [max] must already be resolved
 /// (see [resolveMax] for auto-scale metrics). [peak], when set, draws a radial tick just
-/// outside the arc at the peak angle; it snaps (is not animated).
+/// outside the arc at the peak angle; it snaps (is not animated). [secondary], when set,
+/// draws a tick across the arc in [RtmColors.secondary] (a second value on the same
+/// scale, e.g. GPU memory on a GPU load dial).
 class GaugeArc extends StatelessWidget {
   const GaugeArc({
     super.key,
@@ -23,6 +25,7 @@ class GaugeArc extends StatelessWidget {
     this.color,
     this.size,
     this.peak,
+    this.secondary,
   });
 
   final double? value;
@@ -38,11 +41,18 @@ class GaugeArc extends StatelessWidget {
   /// Held peak in the same units as [value]; null = no marker.
   final double? peak;
 
+  /// Second value in the same units as [value]; null = no tick.
+  final double? secondary;
+
   @override
   Widget build(BuildContext context) {
     final c = RtmColors.of(context);
     final v = value;
     final span = max - min;
+    final sv = secondary;
+    final secondaryFrac = sv == null || !sv.isFinite || span <= 0
+        ? null
+        : ((sv - min) / span).clamp(0.0, 1.0).toDouble();
     final frac = v == null || span <= 0
         ? 0.0
         : ((v - min) / span).clamp(0.0, 1.0).toDouble();
@@ -72,6 +82,8 @@ class GaugeArc extends StatelessWidget {
               showValue: v != null,
               peakFraction: peakFrac,
               peakColor: peakColor,
+              secondaryFraction: secondaryFrac,
+              secondaryColor: c.secondary,
             ),
             child: Stack(
               children: [
@@ -151,6 +163,8 @@ class GaugeArcPainter extends CustomPainter {
     this.showValue = true,
     this.peakFraction,
     this.peakColor = const Color(0xFFFFFFFF),
+    this.secondaryFraction,
+    this.secondaryColor = const Color(0xFFB794F6),
   });
 
   final double fraction;
@@ -162,6 +176,10 @@ class GaugeArcPainter extends CustomPainter {
   /// 0..1 position of the peak tick; null = none.
   final double? peakFraction;
   final Color peakColor;
+
+  /// 0..1 position of the second-value tick, drawn across the arc; null = none.
+  final double? secondaryFraction;
+  final Color secondaryColor;
 
   /// How far the peak tick reaches beyond the arc's outer edge. Always reserved, so the
   /// gauge does not change size when peak hold is toggled.
@@ -182,6 +200,22 @@ class GaugeArcPainter extends CustomPainter {
     final f = fraction.clamp(0.0, 1.0);
     if (showValue && f > 0.001) {
       canvas.drawArc(rect, _start, _sweep * f, false, p..color = color);
+    }
+    final sf = secondaryFraction;
+    if (sf != null && sf.isFinite) {
+      // Radial tick across the whole stroke, a little proud of both edges.
+      final a = _start + _sweep * sf.clamp(0.0, 1.0);
+      final dir = Offset(math.cos(a), math.sin(a));
+      final half = stroke / 2 + math.min(2.0, out);
+      canvas.drawLine(
+        center + dir * (r - half),
+        center + dir * (r + half),
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = (stroke * 0.4).clamp(2.0, 4.0)
+          ..strokeCap = StrokeCap.round
+          ..color = secondaryColor,
+      );
     }
     final pf = peakFraction;
     if (pf != null && pf.isFinite) {
@@ -209,5 +243,7 @@ class GaugeArcPainter extends CustomPainter {
       old.stroke != stroke ||
       old.showValue != showValue ||
       old.peakFraction != peakFraction ||
-      old.peakColor != peakColor;
+      old.peakColor != peakColor ||
+      old.secondaryFraction != secondaryFraction ||
+      old.secondaryColor != secondaryColor;
 }

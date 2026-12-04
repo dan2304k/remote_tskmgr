@@ -15,6 +15,7 @@ class BarTile extends StatelessWidget {
     required this.max,
     this.color,
     this.peak,
+    this.secondary,
   });
 
   final double? value;
@@ -26,6 +27,9 @@ class BarTile extends StatelessWidget {
 
   /// Held peak; drawn as a thin tick on the bar. Null = none.
   final double? peak;
+
+  /// Second value in the same units as [value], drawn as a tick; null = none.
+  final double? secondary;
 
   @override
   Widget build(BuildContext context) {
@@ -76,7 +80,14 @@ class BarTile extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 3),
-        HBar(value: v, min: min, max: max, peak: peak, color: color),
+        HBar(
+          value: v,
+          min: min,
+          max: max,
+          peak: peak,
+          color: color,
+          secondary: secondary,
+        ),
       ],
     );
   }

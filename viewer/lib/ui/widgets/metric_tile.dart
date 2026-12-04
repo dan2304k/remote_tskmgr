@@ -17,9 +17,10 @@ import 'number_tile.dart';
 import 'sparkline.dart';
 import 'value_follower.dart';
 
-/// Makes a disk or network tile tappable: a tap switches that metric to its next view
-/// (disk: MB/s -> active %; network: MB/s -> Mbps -> utilization %) on every host. Other
-/// metrics are returned as they are, so their taps still reach the card.
+/// Makes a disk, network or GPU tile tappable: a tap switches that metric to its next
+/// view (disk: MB/s -> active %; network: MB/s -> Mbps -> utilization %; GPU: load % ->
+/// memory %) on every host. Other metrics are returned as they are, so their taps still
+/// reach the card.
 class ViewCycleTap extends StatelessWidget {
   const ViewCycleTap({super.key, required this.metricKey, required this.child});
 
@@ -87,13 +88,15 @@ class MetricTile extends StatelessWidget {
     final max = resolveMax(m, ring);
     final target = displayValue(host, slot.key, m.v, smoothingWindowMs);
     final peak = peakFor(host, slot.key, peakHoldSeconds);
+    final secondary = host.secondary(slot.key)?.v;
 
     final Widget body = ValueFollower(
       target: target,
       tau: followerTau(host.interval),
       range: max - m.min,
       enabled: smoothAnimation,
-      builder: (context, v) => _body(context, st, m, v, max, peak, ring),
+      builder: (context, v) =>
+          _body(context, st, m, v, max, peak, ring, secondary),
     );
     return _withSparkline(context, body, st, m, ring, peak);
   }
@@ -107,6 +110,7 @@ class MetricTile extends StatelessWidget {
     double max,
     double? peak,
     RingBuffer? ring,
+    double? secondary,
   ) {
     final color = RtmColors.of(context).forValue(v, min: m.min, max: m.max);
     return switch (st) {
@@ -119,6 +123,7 @@ class MetricTile extends StatelessWidget {
         color: color,
         size: gaugeSize,
         peak: peak,
+        secondary: secondary,
       ),
       TileStyle.bar => BarTile(
         value: v,
@@ -128,6 +133,7 @@ class MetricTile extends StatelessWidget {
         max: max,
         color: color,
         peak: peak,
+        secondary: secondary,
       ),
       TileStyle.barTile => BarGaugeTile(
         value: v,
@@ -138,6 +144,7 @@ class MetricTile extends StatelessWidget {
         color: color,
         size: gaugeSize,
         peak: peak,
+        secondary: secondary,
       ),
       TileStyle.number => NumberTile(
         value: v,
@@ -334,6 +341,7 @@ class MetricBarRow extends StatelessWidget {
     final c = RtmColors.of(context);
     final max = resolveMax(m, host.ring(slot.key));
     final peak = peakFor(host, slot.key, peakHoldSeconds);
+    final secondary = host.secondary(slot.key)?.v;
     return ValueFollower(
       target: displayValue(host, slot.key, m.v, smoothingWindowMs),
       tau: followerTau(host.interval),
@@ -348,6 +356,7 @@ class MetricBarRow extends StatelessWidget {
         peak: peak,
         color: c.forValue(v, min: m.min, max: m.max),
         compact: compact,
+        secondary: secondary,
       ),
     );
   }

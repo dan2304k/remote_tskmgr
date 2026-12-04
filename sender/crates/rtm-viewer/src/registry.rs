@@ -102,7 +102,7 @@ impl Host {
         out
     }
     /// The history key `views` show for metric `key`.
-    pub fn series_key<'a>(&self, key: &'a str, views: &Views) -> &'a str {
+    pub fn series_key(&self, key: &str, views: &Views) -> String {
         views.series_for(key, |s| self.derived.iter().any(|(k, _)| k == s))
     }
 
@@ -119,12 +119,35 @@ impl Host {
                 let m = m.map(|m| {
                     self.derived
                         .iter()
-                        .find(|(d, _)| d == s)
+                        .find(|(d, _)| *d == s)
                         .map_or(m, |(_, d)| d.clone())
                 });
                 (k, m)
             })
             .collect()
+    }
+
+    /// The value drawn as a tick beside metric `key`'s main value, if any: for a GPU, the
+    /// view not chosen (memory % on a load row, load % on a memory row). Both are 0..100 %,
+    /// so the tick shares the row's scale. `None` when the sender has no value for it.
+    pub fn secondary(&self, key: &str, views: &Views) -> Option<f64> {
+        if !views::is_gpu(key) {
+            return None;
+        }
+        let other = Views {
+            gpu: views.gpu.next(),
+            ..*views
+        };
+        let s = self.series_key(key, &other);
+        if s == self.series_key(key, views) {
+            return None;
+        }
+        self.derived
+            .iter()
+            .chain(self.metrics.iter())
+            .find(|(k, _)| *k == s)
+            .and_then(|(_, m)| m.v)
+            .filter(|v| v.is_finite())
     }
 
     /// Largest sample in the history (auto-scaling for `max: null`).
@@ -349,8 +372,36 @@ mod tests {
         assert_eq!(shown[0].1.as_ref().unwrap().v, Some(40.0));
         assert_eq!(shown[1].1.as_ref().unwrap().unit, "%");
         let series = h.series_key("disk", &v);
-        let hist: Vec<Option<f64>> = h.history[series].iter().copied().collect();
+        let hist: Vec<Option<f64>> = h.history[&series].iter().copied().collect();
         assert_eq!(hist, [Some(10.0), Some(20.0), Some(30.0)]);
+    }
+
+    #[test]
+    fn gpu_secondary_is_the_view_not_shown() {
+        use crate::views::{GpuView, Views};
+        use rtm_protocol::serde_json::json;
+        let t = Instant::now();
+        let mut r = Registry::default();
+        let mut p = pkt("a", 1, 10_000, &[("cpu", Some(5.0))]);
+        let mut gpu = Metric::percent("GPU", Some(60.0));
+        gpu.detail = json!({"vram_used_mb": 2000, "vram_total_mb": 8000})
+            .as_object()
+            .cloned();
+        p.set_metric("gpu", gpu);
+        assert!(r.ingest(&p, "x", false, t));
+        let h = r.get("a").unwrap();
+        let load = Views::default();
+        assert_eq!(h.secondary("gpu", &load), Some(25.0));
+        assert_eq!(h.secondary("cpu", &load), None);
+        let mem = Views {
+            gpu: GpuView::Memory,
+            ..Views::default()
+        };
+        assert_eq!(h.secondary("gpu", &mem), Some(60.0));
+        // No VRAM figures: no memory tick.
+        let p = pkt("a", 2, 11_000, &[("gpu", Some(70.0))]);
+        assert!(r.ingest(&p, "x", false, t));
+        assert_eq!(r.get("a").unwrap().secondary("gpu", &load), None);
     }
 
     #[test]

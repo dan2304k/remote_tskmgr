@@ -102,10 +102,13 @@ class HostState {
   DateTime lastSeen;
   HostStatus status = HostStatus.live;
 
-  /// One ring per metric key; created on first sight. 120 samples. Derived series
-  /// (`disk#active`, ... see metric_views.dart) have rings here too; use [ring] to get
+  /// One ring per metric key; created on first sight. 120 samples. Use [ring] to get
   /// the one the current [views] show for a metric.
   final Map<String, RingBuffer> history = {};
+
+  /// One ring per derived series (`disk#active`, `gpu#mem`, ... see
+  /// metric_views.dart), kept apart from [history] so that holds wire keys only.
+  final Map<String, RingBuffer> seriesHistory = {};
 
   /// The views (disk / net mode, combined GPUs) [metrics] and [ring] follow. Set by
   /// [HostRegistry.views].
@@ -150,7 +153,24 @@ class HostState {
   }
 
   /// The history ring shown for metric [key] under the current [views].
-  RingBuffer? ring(String key) => history[seriesKey(key)];
+  RingBuffer? ring(String key) {
+    final s = seriesKey(key);
+    return s == key ? history[key] : seriesHistory[s];
+  }
+
+  /// The value shown as a tick beside metric [key]'s main value, or null: for a GPU, the
+  /// view not chosen (memory % on a load dial, load % on a memory dial). Both are 0..100
+  /// %, so the tick shares the main value's scale. Null when the sender has no value
+  /// for it (no VRAM figures).
+  Metric? secondary(String key) {
+    if (!isGpuKey(key) || !identical(_mergedFor, latest)) return null;
+    final other = views.copyWith(gpu: views.gpu.next);
+    final s = other.seriesFor(key, _derived.containsKey);
+    if (s == seriesKey(key)) return null;
+    final m = _derived[s] ?? _merged[s];
+    final v = m?.v;
+    return v != null && v.isFinite ? m : null;
+  }
 
   /// Whether metric [key] is folded into another one by the current [views] (`gpu2`,
   /// `gpu3`, ... while GPUs are combined), so it gets no tile of its own.
@@ -227,8 +247,8 @@ class HostState {
       history.remove(k);
     }
     // Derived series go with their metric.
-    history.removeWhere(
-      (k, _) => k.contains('#') && !metricLastSeen.containsKey(baseKeyOf(k)),
+    seriesHistory.removeWhere(
+      (k, _) => !metricLastSeen.containsKey(baseKeyOf(k)),
     );
   }
 
@@ -346,7 +366,9 @@ class HostRegistry extends ChangeNotifier {
     });
     state._setMerged(p, state._staticDetail.apply(p.metrics, now));
     state._derived.forEach((key, m) {
-      state.history.putIfAbsent(key, () => RingBuffer(kHistoryLength)).add(m.v);
+      state.seriesHistory
+          .putIfAbsent(key, () => RingBuffer(kHistoryLength))
+          .add(m.v);
     });
     state._recentAtTick = state.recentMetricKeys(now);
     _firstAccepted ??= now;
@@ -385,6 +407,8 @@ class HostRegistry extends ChangeNotifier {
     if (oldest == null) return;
     state.metricLastSeen.remove(oldest);
     state.history.remove(oldest);
+    final gone = oldest;
+    state.seriesHistory.removeWhere((k, _) => baseKeyOf(k) == gone);
   }
 
   /// Removes any host, live or not. A live host reappears with its next packet.

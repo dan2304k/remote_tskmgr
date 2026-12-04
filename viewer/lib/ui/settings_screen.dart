@@ -406,9 +406,24 @@ class _DisplaySection extends StatelessWidget {
             onSelectionChanged: (s) => config.netView = s.first,
           ),
         ),
+        _LabeledControl(
+          label: 'GPU shows',
+          child: SegmentedButton<GpuView>(
+            key: const ValueKey('gpu-view'),
+            showSelectedIcon: false,
+            segments: const [
+              ButtonSegment(value: GpuView.utilization, label: Text('Load %')),
+              ButtonSegment(value: GpuView.memory, label: Text('Memory %')),
+            ],
+            selected: {config.gpuView},
+            onSelectionChanged: (s) => config.gpuView = s.first,
+          ),
+        ),
         const ListTile(
           dense: true,
-          subtitle: Text('Tip: tap a disk or network dial to switch its view.'),
+          subtitle: Text(
+            'Tip: tap a disk, network or GPU dial to switch its view.',
+          ),
         ),
         SwitchListTile(
           key: const ValueKey('combine-gpus'),

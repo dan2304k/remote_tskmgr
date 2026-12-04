@@ -658,6 +658,9 @@ fn viewer_section_defaults_and_validation() {
     views.viewer.net_view = "utilization".into();
     views.viewer.disk_view = "active".into();
     assert!(views.validate().is_ok());
+    assert_eq!(c.viewer.gpu_view, "utilization");
+    views.viewer.gpu_view = "vram".into();
+    assert!(views.validate().is_err(), "unknown gpu_view");
     let mut bad = c;
     bad.viewer.port = 0;
     assert!(bad

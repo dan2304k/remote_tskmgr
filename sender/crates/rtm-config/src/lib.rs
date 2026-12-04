@@ -102,6 +102,8 @@ pub struct Viewer {
     pub disk_view: String,
     /// How the network row is shown: `mbytes` (MB/s), `mbits` (Mbps) or `utilization` (%).
     pub net_view: String,
+    /// How GPU rows are shown: `utilization` (%) or `memory` (VRAM in use, %).
+    pub gpu_view: String,
     /// Show a host's GPUs as one row (average utilization).
     pub combine_gpus: bool,
 }
@@ -110,6 +112,8 @@ pub struct Viewer {
 pub const DISK_VIEWS: &[&str] = &["throughput", "active"];
 /// Valid `[viewer] net_view` values.
 pub const NET_VIEWS: &[&str] = &["mbytes", "mbits", "utilization"];
+/// Valid `[viewer] gpu_view` values.
+pub const GPU_VIEWS: &[&str] = &["utilization", "memory"];
 
 impl Default for Viewer {
     fn default() -> Self {
@@ -121,6 +125,7 @@ impl Default for Viewer {
             open_on_start: false,
             disk_view: "throughput".into(),
             net_view: "mbytes".into(),
+            gpu_view: "utilization".into(),
             combine_gpus: false,
         }
     }
@@ -306,6 +311,13 @@ impl Config {
                 "viewer.disk_view = '{}' (must be one of {})",
                 self.viewer.disk_view,
                 DISK_VIEWS.join(", ")
+            ));
+        }
+        if !GPU_VIEWS.contains(&self.viewer.gpu_view.as_str()) {
+            errs.push(format!(
+                "viewer.gpu_view = '{}' (must be one of {})",
+                self.viewer.gpu_view,
+                GPU_VIEWS.join(", ")
             ));
         }
         if !NET_VIEWS.contains(&self.viewer.net_view.as_str()) {
@@ -869,6 +881,7 @@ show_local = true          # show this PC's own card (no network needed)
 open_on_start = false      # open the viewer window at launch
 disk_view = "throughput"   # throughput (MB/s) | active (active time %); click the row to switch
 net_view = "mbytes"        # mbytes (MB/s) | mbits (Mbps) | utilization (%); click the row to switch
+gpu_view = "utilization"   # utilization (%) | memory (VRAM in use, %); click a GPU row to switch
 combine_gpus = false       # show a host's GPUs as one row (average utilization)
 "#
     )

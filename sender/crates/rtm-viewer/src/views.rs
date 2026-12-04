@@ -78,40 +78,80 @@ impl NetView {
     }
 }
 
+/// How GPU rows (`gpu`, `gpu2`, ..., and the combined one) are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GpuView {
+    /// Utilization % (the metric's own value).
+    #[default]
+    Utilization,
+    /// Dedicated memory in use, % of the total (`vram_used_mb` / `vram_total_mb`).
+    Memory,
+}
+
+impl GpuView {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Utilization => Self::Memory,
+            Self::Memory => Self::Utilization,
+        }
+    }
+    /// Config spelling (`[viewer] gpu_view`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Utilization => "utilization",
+            Self::Memory => "memory",
+        }
+    }
+    /// From the config spelling; anything else is the default.
+    pub fn parse(s: &str) -> Self {
+        match s.trim() {
+            "memory" => Self::Memory,
+            _ => Self::Utilization,
+        }
+    }
+}
+
 /// The chosen views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Views {
     pub disk: DiskView,
     pub net: NetView,
+    pub gpu: GpuView,
     /// Show `gpu`, `gpu2`, ... as one `gpu` item (mean utilization).
     pub combine_gpus: bool,
 }
 
 impl Views {
-    /// Switch `key` to its next view (a click on a disk or network row). False for a key
-    /// with a single view.
+    /// Switch `key` to its next view (a click on a disk, network or GPU row; one GPU view
+    /// for every GPU). False for a key with a single view.
     pub fn cycle(&mut self, key: &str) -> bool {
         match key {
             "disk" => self.disk = self.disk.next(),
             "net" => self.net = self.net.next(),
+            k if is_gpu(k) => self.gpu = self.gpu.next(),
             _ => return false,
         }
         true
     }
 
     /// The history series shown for metric `key`: `key`, or a derived one in `available`.
-    pub fn series_for<'a>(&self, key: &'a str, available: impl Fn(&str) -> bool) -> &'a str {
-        let s = match key {
-            "disk" if self.disk == DiskView::Active => DISK_ACTIVE,
-            "net" if self.net == NetView::Megabits => NET_MBIT,
-            "net" if self.net == NetView::Utilization => NET_UTIL,
-            "gpu" if self.combine_gpus => GPU_ALL,
-            _ => return key,
-        };
-        if available(s) {
-            s
+    pub fn series_for(&self, key: &str, available: impl Fn(&str) -> bool) -> String {
+        let base = if key == "gpu" && self.combine_gpus && available(GPU_ALL) {
+            GPU_ALL
         } else {
             key
+        };
+        let s = match key {
+            "disk" if self.disk == DiskView::Active => DISK_ACTIVE.to_string(),
+            "net" if self.net == NetView::Megabits => NET_MBIT.to_string(),
+            "net" if self.net == NetView::Utilization => NET_UTIL.to_string(),
+            k if is_gpu(k) && self.gpu == GpuView::Memory => gpu_memory_series(base),
+            _ => return base.to_string(),
+        };
+        if available(&s) {
+            s
+        } else {
+            base.to_string()
         }
     }
 }
@@ -122,9 +162,19 @@ pub const NET_MBIT: &str = "net#mbit";
 pub const NET_UTIL: &str = "net#util";
 pub const GPU_ALL: &str = "gpu#all";
 
+/// The GPU memory series of GPU metric or series `gpu` (`gpu2` -> `gpu2#mem`).
+pub fn gpu_memory_series(gpu: &str) -> String {
+    format!("{gpu}#mem")
+}
+
 /// Metric keys that have more than one view (click a row to cycle).
 pub fn has_alternate_views(key: &str) -> bool {
-    key == "disk" || key == "net"
+    key == "disk" || key == "net" || is_gpu(key)
+}
+
+/// `gpu`, `gpu2`, `gpu3`, ...
+pub fn is_gpu(key: &str) -> bool {
+    key == "gpu" || is_extra_gpu(key)
 }
 
 /// `gpu2`, `gpu3`, ...
@@ -171,10 +221,37 @@ pub fn derive_series(metrics: &[(String, Metric)]) -> Vec<(String, Metric)> {
         let v = num(n.detail.as_ref(), "util_pct");
         out.push((NET_UTIL.into(), derived(v, "%", n, Some(100.0))));
     }
-    if let Some(g) = combine_gpus(metrics) {
+    let combined = combine_gpus(metrics);
+    for (k, m) in metrics.iter().filter(|(k, _)| is_gpu(k)) {
+        out.push((gpu_memory_series(k), gpu_memory(m)));
+    }
+    if let Some(g) = combined {
+        out.push((gpu_memory_series(GPU_ALL), gpu_memory(&g)));
         out.push((GPU_ALL.into(), g));
     }
     out
+}
+
+/// GPU metric `gpu` as its memory use: `vram_used_mb` / `vram_total_mb` in %, labelled
+/// `VRAM` (`VRAM2`, ... for `GPU2`, ...). `None` when either figure is not reported.
+pub fn gpu_memory(gpu: &Metric) -> Metric {
+    let d = gpu.detail.as_ref();
+    let v = match (num(d, "vram_used_mb"), num(d, "vram_total_mb")) {
+        (Some(u), Some(t)) if t > 0.0 => Some((u / t * 100.0).clamp(0.0, 100.0)),
+        _ => None,
+    };
+    let label = match gpu.label.strip_prefix("GPU") {
+        Some(rest) => format!("VRAM{rest}"),
+        None => "VRAM".into(),
+    };
+    Metric {
+        v,
+        unit: "%".into(),
+        label,
+        min: Some(0.0),
+        max: Some(100.0),
+        detail: gpu.detail.clone(),
+    }
 }
 
 /// `gpu`, `gpu2`, ... as one metric (mean utilization of those with a value, VRAM summed),
@@ -367,6 +444,40 @@ mod tests {
         assert!(gd.get("vram_used_mb").is_none(), "not every GPU reports it");
         assert_eq!(gd["gpu2"]["name"], "B");
         assert!(combine_gpus(&sample(None)[..4]).is_none(), "one GPU");
+    }
+
+    #[test]
+    fn gpu_memory_series() {
+        let d: HashMap<String, Metric> = derive_series(&sample(None)).into_iter().collect();
+        let mut s = sample(None);
+        for (k, m) in s.iter_mut().filter(|(k, _)| k.starts_with("gpu")) {
+            let used = if k == "gpu3" { None } else { Some(2000) };
+            if let (Some(u), Some(d)) = (used, m.detail.as_mut()) {
+                d.insert("vram_used_mb".into(), json!(u));
+            }
+        }
+        let with_used: HashMap<String, Metric> = derive_series(&s).into_iter().collect();
+        assert_eq!(d["gpu#mem"].v, None, "no vram_used_mb");
+        assert_eq!(with_used["gpu#mem"].v, Some(25.0));
+        assert_eq!(with_used["gpu#mem"].label, "VRAM");
+        assert_eq!(with_used["gpu2#mem"].label, "VRAM2");
+        assert_eq!(with_used["gpu2#mem"].v, Some(50.0));
+        assert_eq!(with_used["gpu3#mem"].v, None);
+        assert_eq!(with_used["gpu#all#mem"].v, None, "gpu3 has no used figure");
+        let v = Views {
+            gpu: GpuView::Memory,
+            combine_gpus: true,
+            ..Views::default()
+        };
+        let all = |_: &str| true;
+        assert_eq!(v.series_for("gpu", all), "gpu#all#mem");
+        assert_eq!(v.series_for("gpu2", all), "gpu2#mem");
+        let mut c = Views::default();
+        assert!(c.cycle("gpu2"));
+        assert_eq!(c.gpu, GpuView::Memory);
+        for g in ["utilization", "memory"] {
+            assert_eq!(GpuView::parse(g).as_str(), g);
+        }
     }
 
     #[test]

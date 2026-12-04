@@ -6,7 +6,7 @@ use super::{icon, Ctl, GuiEvent, Outcome, Window};
 use crossbeam_channel::Receiver;
 use eframe::egui;
 use rtm_viewer::ui::{Action, Dashboard};
-use rtm_viewer::views::{DiskView, NetView, Views};
+use rtm_viewer::views::{DiskView, GpuView, NetView, Views};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -54,6 +54,7 @@ fn views_of(v: &rtm_config::Viewer) -> Views {
     Views {
         disk: DiskView::parse(&v.disk_view),
         net: NetView::parse(&v.net_view),
+        gpu: GpuView::parse(&v.gpu_view),
         combine_gpus: v.combine_gpus,
     }
 }
