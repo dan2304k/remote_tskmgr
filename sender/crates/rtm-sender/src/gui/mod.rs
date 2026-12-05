@@ -110,14 +110,23 @@ pub struct Ctl {
 impl Ctl {
     /// Validate, register/unregister autostart if it differs from the real state, write the TOML, hot-apply.
     pub fn save(&self, new: Config) -> anyhow::Result<()> {
+        self.save_with(new, Config::save)
+    }
+
+    /// [`Ctl::save`] with `write` doing the writing (e.g. an in-place edit that keeps the
+    /// file's comments).
+    fn save_with(
+        &self,
+        new: Config,
+        write: impl FnOnce(&Config, &std::path::Path) -> Result<(), rtm_config::ConfigError>,
+    ) -> anyhow::Result<()> {
         new.validate()?;
         let effective = (self.effective)(new.clone()).context("with command line overrides")?;
         // Compare with the real registration, not the old config: installers register it too.
         if new.gui.autostart != autostart::is_enabled() {
             autostart::set_autostart(new.gui.autostart).context("autostart")?;
         }
-        new.save(&self.path)
-            .with_context(|| format!("writing {}", self.path.display()))?;
+        write(&new, &self.path).with_context(|| format!("writing {}", self.path.display()))?;
         *self.cfg.write() = new;
         self.sync_viewer();
         // The file watcher will also notice the write; that second reload diffs to nothing.
@@ -168,7 +177,8 @@ impl Ctl {
         }
         c.viewer = n;
         c.gui.autostart = autostart::is_enabled(); // keep the registration as it is
-        self.save(c)
+                                                   // A click in the viewer window: edit those lines only, keeping the file's comments.
+        self.save_with(c, Config::save_viewer_views)
     }
 
     pub fn toggle_pause(&self) {
@@ -521,6 +531,7 @@ mod tests {
         use rtm_viewer::views::{DiskView, GpuView, NetView, Views};
         let dir = tempfile::tempdir().unwrap();
         let (ctl, rx) = test_ctl(dir.path());
+        std::fs::write(&ctl.path, rtm_config::default_template("test-id")).unwrap();
         ctl.save_viewer_views(&Views::default()).unwrap();
         assert!(rx.try_recv().is_err(), "defaults unchanged: nothing saved");
         let v = Views {
@@ -537,6 +548,11 @@ mod tests {
         );
         assert!(c.viewer.combine_gpus);
         assert_eq!(c.viewer.gpu_view, "memory");
+        let text = std::fs::read_to_string(&ctl.path).unwrap();
+        assert!(
+            text.contains("# GUI build only"),
+            "the file's comments are kept"
+        );
         assert!(matches!(rx.try_recv(), Ok(Control::Reload(_))));
         ctl.viewer.stop();
     }

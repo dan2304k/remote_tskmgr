@@ -233,9 +233,35 @@ impl Config {
         Ok(toml::from_str(s)?)
     }
 
-    /// Load an existing file. Does not create it and does not resolve `id = "auto"`.
+    /// Load an existing file. Does not create it and does not resolve `id = "auto"`. Logs
+    /// [`Config::warnings`].
     pub fn load(path: &Path) -> Result<Config, ConfigError> {
-        Self::from_toml(&std::fs::read_to_string(path)?)
+        let c = Self::from_toml(&std::fs::read_to_string(path)?)?;
+        for w in c.warnings() {
+            tracing::warn!("{}: {w}", path.display());
+        }
+        Ok(c)
+    }
+
+    /// Settings that are not valid but need not stop the sender: `[viewer]` display views
+    /// with an unknown value (a typo, or written by a newer version). The viewer window
+    /// shows the default view for them.
+    pub fn warnings(&self) -> Vec<String> {
+        let v = &self.viewer;
+        [
+            ("disk_view", &v.disk_view, DISK_VIEWS),
+            ("net_view", &v.net_view, NET_VIEWS),
+            ("gpu_view", &v.gpu_view, GPU_VIEWS),
+        ]
+        .into_iter()
+        .filter(|(_, value, allowed)| !allowed.contains(&value.as_str()))
+        .map(|(key, value, allowed)| {
+            format!(
+                "viewer.{key} = '{value}' is not one of {}; the default is shown",
+                allowed.join(", ")
+            )
+        })
+        .collect()
     }
 
     /// A copy for display (`--print-config`): a non-empty secret becomes `SECRET_MASK`.
@@ -260,6 +286,9 @@ impl Config {
         }
         let text = std::fs::read_to_string(path)?;
         let mut cfg = Self::from_toml(&text)?;
+        for w in cfg.warnings() {
+            tracing::warn!("{}: {w}", path.display());
+        }
         if cfg.secret().is_some() {
             tighten_permissions(path);
         }
@@ -285,6 +314,29 @@ impl Config {
         write_atomic(path, &toml::to_string_pretty(self)?)
     }
 
+    /// Write this config where only `[viewer]`'s view keys (`disk_view`, `net_view`,
+    /// `gpu_view`, `combine_gpus`) differ from the file at `path`: those lines are edited in
+    /// place and everything else, comments included, is kept byte for byte. Falls back to
+    /// [`Config::save`] when the file is missing or the edit does not read back as `self`.
+    pub fn save_viewer_views(&self, path: &Path) -> Result<(), ConfigError> {
+        let edited = std::fs::read_to_string(path).ok().and_then(|text| {
+            let v = &self.viewer;
+            let keys = [
+                ("disk_view", toml_str(&v.disk_view)),
+                ("net_view", toml_str(&v.net_view)),
+                ("gpu_view", toml_str(&v.gpu_view)),
+                ("combine_gpus", v.combine_gpus.to_string()),
+            ];
+            let out = set_keys_in_place(&text, "viewer", &keys)?;
+            // Only if the edit means exactly this config (no surprises in odd files).
+            (Config::from_toml(&out).ok().as_ref() == Some(self)).then_some(out)
+        });
+        match edited {
+            Some(text) => write_atomic(path, &text),
+            None => self.save(path),
+        }
+    }
+
     pub fn to_toml_string(&self) -> Result<String, ConfigError> {
         Ok(toml::to_string_pretty(self)?)
     }
@@ -307,27 +359,6 @@ impl Config {
         }
         if self.viewer.port == 0 {
             errs.push("viewer.port must not be 0".into());
-        }
-        if !DISK_VIEWS.contains(&self.viewer.disk_view.as_str()) {
-            errs.push(format!(
-                "viewer.disk_view = '{}' (must be one of {})",
-                self.viewer.disk_view,
-                DISK_VIEWS.join(", ")
-            ));
-        }
-        if !GPU_VIEWS.contains(&self.viewer.gpu_view.as_str()) {
-            errs.push(format!(
-                "viewer.gpu_view = '{}' (must be one of {})",
-                self.viewer.gpu_view,
-                GPU_VIEWS.join(", ")
-            ));
-        }
-        if !NET_VIEWS.contains(&self.viewer.net_view.as_str()) {
-            errs.push(format!(
-                "viewer.net_view = '{}' (must be one of {})",
-                self.viewer.net_view,
-                NET_VIEWS.join(", ")
-            ));
         }
         if let Err(e) = self.broadcast_interfaces() {
             errs.push(e);
@@ -671,6 +702,132 @@ fn replace_id_line(text: &str, id: &str) -> Option<String> {
         out.push_str(line);
     }
     done.then_some(out)
+}
+
+/// `s` as a TOML basic string.
+fn toml_str(s: &str) -> String {
+    toml::Value::String(s.to_string()).to_string()
+}
+
+/// Sets `key = value` (value already TOML) for each of `keys` inside table `[section]`,
+/// keeping everything else byte for byte: an existing line keeps its indent and trailing
+/// comment, a missing key is added after the table's last key line, and a missing table is
+/// appended. `None` when `[section]` appears more than once or a key line is not a plain
+/// `key = value`.
+fn set_keys_in_place(text: &str, section: &str, keys: &[(&str, String)]) -> Option<String> {
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut current = String::new();
+    let mut headers = 0;
+    // Index after which missing keys go: the header, then each key line of the table.
+    let mut insert_at: Option<usize> = None;
+    let mut done = vec![false; keys.len()];
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + keys.len());
+    for line in &lines {
+        let t = line.trim();
+        if let Some(name) = table_header(t) {
+            current = name;
+            if current == section && !t.starts_with("[[") {
+                headers += 1;
+                insert_at = Some(out.len());
+            }
+        } else if current == section && !t.is_empty() && !t.starts_with('#') {
+            let (k, _) = t.split_once('=')?;
+            let k = k.trim();
+            if let Some(i) = keys.iter().position(|(key, _)| *key == k) {
+                if done[i] {
+                    return None;
+                }
+                out.push(with_value(line, &keys[i].1)?);
+                done[i] = true;
+                insert_at = Some(out.len());
+                continue;
+            }
+            insert_at = Some(out.len() + 1);
+        }
+        out.push((*line).to_string());
+    }
+    if headers > 1 {
+        return None;
+    }
+    let missing: Vec<String> = keys
+        .iter()
+        .zip(&done)
+        .filter(|(_, d)| !**d)
+        .map(|((k, v), _)| format!("{k} = {v}{nl}"))
+        .collect();
+    match insert_at {
+        _ if missing.is_empty() => {}
+        Some(at) => {
+            if at > 0 && !out[at - 1].ends_with('\n') {
+                out[at - 1].push_str(nl);
+            }
+            for (j, m) in missing.into_iter().enumerate() {
+                out.insert(at + j, m);
+            }
+        }
+        None => {
+            if out.last().is_some_and(|l| !l.ends_with('\n')) {
+                out.push(nl.to_string());
+            }
+            if !out.is_empty() {
+                out.push(nl.to_string());
+            }
+            out.push(format!("[{section}]{nl}"));
+            out.extend(missing);
+        }
+    }
+    Some(out.concat())
+}
+
+/// `line` (`key = value  # comment`) with its value replaced by `value` (TOML), keeping
+/// everything else: indent, spacing, and the comment's column where the new value fits.
+fn with_value(line: &str, value: &str) -> Option<String> {
+    let eq = line.find('=')?;
+    let after = &line[eq + 1..];
+    let start = eq + 1 + (after.len() - after.trim_start().len());
+    let rest = &line[start..];
+    let body = rest.trim_end_matches(['\r', '\n']);
+    let tail = &rest[body.len()..]; // line ending
+    let (old, comment) = match comment_of(body) {
+        Some(c) => (body[..body.len() - c.len()].trim_end(), Some(c)),
+        None => (body.trim_end(), None),
+    };
+    if old.is_empty() {
+        return None;
+    }
+    if old == value {
+        return Some(line.to_string());
+    }
+    let mut out = format!("{}{value}", &line[..start]);
+    if let Some(c) = comment {
+        // Spaces between the old value and the comment, minus the growth (at least one).
+        let gap = body.len() - c.len() - old.len();
+        let gap = (gap + old.len()).saturating_sub(value.len()).max(1);
+        out.push_str(&" ".repeat(gap));
+        out.push_str(c);
+    }
+    out.push_str(tail);
+    Some(out)
+}
+
+/// The `# comment` after a TOML value (`rest` is the text after `=`), if any: the first
+/// `#` outside a quoted string.
+fn comment_of(rest: &str) -> Option<&str> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, c) in rest.char_indices() {
+        match quote {
+            Some('"') if escaped => escaped = false,
+            Some('"') if c == '\\' => escaped = true,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '#' => return Some(rest[i..].trim_end()),
+            None => {}
+        }
+    }
+    None
 }
 
 /// The table name of a `[name]` / `[[name]]` header line (comment allowed after it).

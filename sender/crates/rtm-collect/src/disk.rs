@@ -156,7 +156,18 @@ fn physical_of(name: &str, mount: &str) -> Vec<String> {
         };
     }
     #[cfg(target_os = "linux")]
-    return crate::disk_active::linux::whole_disks_of(std::path::Path::new("/"), name);
+    {
+        use crate::disk_active::linux::{device_of_mount, whole_disks_by_number, whole_disks_of};
+        let root = std::path::Path::new("/");
+        let by_name = whole_disks_of(root, name);
+        if !by_name.is_empty() || mount.trim().is_empty() {
+            return by_name;
+        }
+        // A name sysfs does not know (`/dev/root`): by the mounted file system's device.
+        return device_of_mount(mount)
+            .map(|(major, minor)| whole_disks_by_number(root, major, minor))
+            .unwrap_or_default();
+    }
     #[allow(unreachable_code)]
     {
         let _ = name;

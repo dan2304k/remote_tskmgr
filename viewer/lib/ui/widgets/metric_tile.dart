@@ -91,6 +91,9 @@ class MetricTile extends StatelessWidget {
     final secondary = host.secondary(slot.key)?.v;
 
     final Widget body = ValueFollower(
+      // A new view (tap) starts from its own value instead of gliding from the old
+      // one under the new unit.
+      key: ValueKey(host.seriesKey(slot.key)),
       target: target,
       tau: followerTau(host.interval),
       range: max - m.min,
@@ -343,6 +346,9 @@ class MetricBarRow extends StatelessWidget {
     final peak = peakFor(host, slot.key, peakHoldSeconds);
     final secondary = host.secondary(slot.key)?.v;
     return ValueFollower(
+      // A new view (tap) starts from its own value instead of gliding from the old
+      // one under the new unit.
+      key: ValueKey(host.seriesKey(slot.key)),
       target: displayValue(host, slot.key, m.v, smoothingWindowMs),
       tau: followerTau(host.interval),
       range: max - m.min,
@@ -415,6 +421,9 @@ class MetricLineGraph extends StatelessWidget {
     final range = resolveMax(m, ring) - m.min;
     // Value text glides; the plot scrolls by the time since the last packet.
     return ValueFollower(
+      // A new view (tap) starts from its own value instead of gliding from the old
+      // one under the new unit.
+      key: ValueKey(host.seriesKey(slot.key)),
       target: target,
       tau: followerTau(host.interval),
       range: range,

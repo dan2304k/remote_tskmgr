@@ -429,6 +429,8 @@ struct State {
     slow_logged: Option<Instant>,
     /// Static detail values (totals, names) go out only every `SLOW_EVERY` or on change.
     slow_detail: rtm_collect::SlowDetail,
+    /// `Sender::tcp_connects` as last seen: a change means a TCP viewer (re)connected.
+    tcp_connects: u64,
 }
 
 impl State {
@@ -459,6 +461,7 @@ impl State {
             local: None,
             slow_logged: None,
             slow_detail: rtm_collect::SlowDetail::new(),
+            tcp_connects: 0,
         })
     }
 
@@ -501,6 +504,7 @@ impl State {
                     self.sender = None; // drop old sockets / TCP threads first
                     self.targets = t;
                     self.sender = make_sender(&self.targets);
+                    self.new_sender();
                     self.last_sender_attempt = Instant::now();
                 }
                 Err(e) => {
@@ -521,6 +525,12 @@ impl State {
         // Anything may have changed (names with privacy, the collector set): send it all again.
         self.slow_detail = rtm_collect::SlowDetail::new();
         ch.interval
+    }
+
+    /// A sender was (re)built: its destinations have seen none of the static detail values.
+    fn new_sender(&mut self) {
+        self.tcp_connects = 0;
+        self.slow_detail = rtm_collect::SlowDetail::new();
     }
 
     fn tick(&mut self) {
@@ -564,6 +574,7 @@ impl State {
         {
             self.last_sender_attempt = Instant::now();
             self.sender = make_sender(&self.targets);
+            self.new_sender();
         }
         let Some(sender) = self.sender.as_mut() else {
             tracing::trace!(seq = packet.seq, "no sender; packet dropped");
@@ -571,8 +582,16 @@ impl State {
         };
         match sender.send(&packet) {
             Ok(bytes) => {
-                // Only values that went out, after any trimming, count as sent.
-                self.slow_detail.record(now, kept, &packet);
+                let connects = sender.tcp_connects();
+                if connects != self.tcp_connects {
+                    // A TCP viewer (re)connected and missed the names and totals sent
+                    // before: send them all again from the next packet.
+                    self.tcp_connects = connects;
+                    self.slow_detail = rtm_collect::SlowDetail::new();
+                } else if sender.delivered() {
+                    // Only values that left this host, after any trimming, count as sent.
+                    self.slow_detail.record(now, kept, &packet);
+                }
                 if !self.send_ok {
                     tracing::info!("sending recovered");
                     self.send_ok = true;
@@ -841,6 +860,42 @@ mod tests {
             "the test needs a first packet that is trimmed"
         );
         assert_eq!(named.len(), 8, "every GPU's name went out: {named:?}");
+    }
+
+    #[test]
+    fn static_values_with_privacy_on() {
+        use rtm_protocol::serde_json::json;
+        // The packet carries "GPU #0", the collector the real name: held back and repeated
+        // like any static value, and never the real name.
+        let gpu = || -> Vec<(String, Metric)> {
+            let d = json!({"name": "NVIDIA GeForce RTX 4090", "adapter_index": 0,
+                           "vram_used_mb": 100, "vram_total_mb": 24564});
+            vec![(
+                "gpu".into(),
+                Metric::percent("GPU", Some(5.0)).with_detail(d.as_object().unwrap().clone()),
+            )]
+        };
+        let mut m = meta(None);
+        m.privacy = true;
+        let mut slow = rtm_collect::SlowDetail::new();
+        let t0 = Instant::now();
+        let mut names = Vec::new();
+        for secs in [0, 1, 2, 31] {
+            let now = t0 + Duration::from_secs(secs);
+            let mut metrics = gpu();
+            let kept = slow.strip(now, &mut metrics);
+            let p = build_packet(&m, secs, 1000, metrics);
+            let d = &p.metrics["gpu"]["detail"];
+            assert!(d.get("adapter_index").is_none());
+            names.push(d.get("name").and_then(|n| n.as_str()).map(str::to_string));
+            slow.record(now, kept, &p);
+        }
+        let gpu0 = Some("GPU #0".to_string());
+        assert_eq!(
+            names,
+            [gpu0.clone(), None, None, gpu0],
+            "sent, held, held, repeated"
+        );
     }
 
     #[test]

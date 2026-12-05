@@ -124,8 +124,10 @@ idle disks sit next to it; the throughput `v` is the total over all disks. Absen
 sender cannot measure it.
 
 **`net.detail.util_pct`** is Task Manager's network utilization: (received + sent bits per
-second) / link speed × 100, capped at 100, for the busiest interface whose link speed is
-known. Absent when no counted interface reports a link speed.
+second) / link speed × 100, capped at 100, for the busiest physical interface whose link
+speed is known. VPN and other virtual adapters (tun / tap / WireGuard, bridges) are left out
+of it, as their reported speeds are nominal; their traffic still counts in the MB/s. Absent
+when no counted physical interface reports a link speed.
 
 Viewers may offer these as alternative views of `disk` (MB/s or active %) and `net` (MB/s,
 Mbps = MB/s × 8, or utilization %), and may show `gpu`, `gpu2`, … combined as one item. The
@@ -138,8 +140,10 @@ driver gives no VRAM figures, is left out of the memory % rather than blanking i
 These detail keys hold values that rarely change: `name`, `total_mb`, `swap_total_mb`,
 `vram_total_mb`, `max_freq_mhz`. A sender may leave them out of a packet when it sent the
 same value for the same metric less than 30 s earlier; it must send them again when they
-change and at least every 30 s. A value only counts as sent if it was in a packet that went
-out: one trimmed to fit the size limit, or not sent at all, is offered again next interval. A viewer keeps the last value of each per host and metric
+change and at least every 30 s. A value only counts as sent if it was in a packet that
+reached a destination (a UDP datagram the OS accepted, or a line for a connected TCP
+viewer): one trimmed to fit the size limit, or not sent at all, is offered again next
+interval, and after a TCP viewer (re)connects every value is sent again. A viewer keeps the last value of each per host and metric
 for 90 s and shows it while the key is absent. (Older viewers simply show fewer detail rows
 between repeats.)
 

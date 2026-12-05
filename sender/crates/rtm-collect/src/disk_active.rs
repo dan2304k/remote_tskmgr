@@ -71,6 +71,17 @@ pub(crate) fn selected(only: Option<&[String]>, names: &[&str]) -> bool {
     })
 }
 
+/// Whether the PhysicalDisk counter instance `name` (`0 C: D:`: the disk number, then its
+/// drive letters) counts under `only` (drive letters). `_Total` never does.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn instance_selected(name: &str, only: Option<&[String]>) -> bool {
+    if name == "_Total" {
+        return false;
+    }
+    let parts: Vec<&str> = name.split_whitespace().collect();
+    selected(only, &parts)
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod linux {
     use super::{busy_pct, selected};
@@ -121,6 +132,38 @@ pub(crate) mod linux {
         out.sort();
         out.dedup();
         out
+    }
+
+    /// [`whole_disks_of`] for the block device with number `major:minor`, found through
+    /// `sys/dev/block/<major>:<minor>` (a link into the device tree ending in the device's
+    /// name). For volumes whose name is not in sysfs, such as `/dev/root`.
+    pub(crate) fn whole_disks_by_number(root: &Path, major: u64, minor: u64) -> Vec<String> {
+        let link = root.join(format!("sys/dev/block/{major}:{minor}"));
+        let Ok(target) = std::fs::read_link(&link) else {
+            return Vec::new();
+        };
+        match target.file_name().and_then(|n| n.to_str()) {
+            Some(name) => whole_disks_of(root, name),
+            None => Vec::new(),
+        }
+    }
+
+    /// The device number (major, minor) of the file system mounted at `mount`.
+    pub(crate) fn device_of_mount(mount: &str) -> Option<(u64, u64)> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let dev = std::fs::metadata(mount).ok()?.dev();
+            // glibc's major() / minor() encoding.
+            let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+            let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+            Some((major, minor))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = mount;
+            None
+        }
     }
 
     /// The `dm-N` entry whose `dm/name` is `name`.
@@ -260,12 +303,7 @@ mod windows_pdh {
             let items = self.array()?;
             items
                 .into_iter()
-                .filter(|(name, _)| name != "_Total")
-                .filter(|(name, _)| {
-                    // "0 C: D:" -> ["0", "C:", "D:"]
-                    let parts: Vec<&str> = name.split_whitespace().collect();
-                    super::selected(only, &parts)
-                })
+                .filter(|(name, _)| super::instance_selected(name, only))
                 .map(|(_, idle)| (100.0 - idle).clamp(0.0, 100.0))
                 .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))))
         }
@@ -435,5 +473,20 @@ mod tests {
         assert_eq!(w("/dev/md0"), ["sda", "sdb"]);
         assert!(w("/dev/mapper/missing").is_empty());
         assert!(w("tmpfs").is_empty());
+
+        // `/dev/root` (Raspberry Pi): not in sysfs by name, found by device number.
+        assert!(w("/dev/root").is_empty());
+        mk("sys/block/mmcblk0/device");
+        mk("sys/block/mmcblk0/mmcblk0p2");
+        mk("sys/dev/block");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            "../../devices/platform/mmc/block/mmcblk0/mmcblk0p2",
+            r.join("sys/dev/block/179:2"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        assert_eq!(linux::whole_disks_by_number(r, 179, 2), ["mmcblk0"]);
+        assert!(linux::whole_disks_by_number(r, 8, 1).is_empty());
     }
 }

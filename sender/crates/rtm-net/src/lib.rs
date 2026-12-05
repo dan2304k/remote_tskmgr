@@ -160,6 +160,8 @@ pub struct Sender {
     tcp: Vec<TcpWriter>,
     last_error_log: HashMap<SocketAddr, Instant>,
     last_size_warn: Option<Instant>,
+    /// Whether the last `send` reached a destination (see [`Sender::delivered`]).
+    delivered: bool,
 }
 
 impl Sender {
@@ -248,6 +250,7 @@ impl Sender {
             tcp,
             last_error_log: HashMap::new(),
             last_size_warn: None,
+            delivered: false,
         };
         for b in &mut me.broadcasts {
             b.refresh_if_due();
@@ -262,6 +265,7 @@ impl Sender {
 
     /// Serialise once, fan out to every target. UDP errors are logged per target and do not
     /// abort the others. Returns the serialised size in bytes (callers may warn > PACKET_WARN_BYTES).
+    /// `Ok` does not mean any destination got it: see [`Sender::delivered`].
     pub fn send(&mut self, packet: &Packet) -> Result<usize, NetError> {
         let json = packet.to_json()?;
         let len = json.len();
@@ -278,6 +282,7 @@ impl Sender {
             );
         }
 
+        let mut delivered = false;
         let mut dests: Vec<SocketAddr> = Vec::new();
         for b in &mut self.broadcasts {
             b.refresh_if_due();
@@ -307,6 +312,7 @@ impl Sender {
                 Ok(sock) => sock.send_to(json.as_bytes(), a).map(|_| ()),
                 Err(e) => Err(e),
             };
+            delivered |= r.is_ok();
             if let Err(e) = r {
                 let due = self
                     .last_error_log
@@ -324,10 +330,26 @@ impl Sender {
             line.push('\n');
             let line: Arc<str> = line.into();
             for w in &self.tcp {
+                // Queued either way; it counts as delivered only to a connected viewer.
+                delivered |= w.is_connected();
                 w.push(line.clone());
             }
         }
+        self.delivered = delivered;
         Ok(len)
+    }
+
+    /// Whether the last [`Sender::send`] reached at least one destination: a UDP datagram
+    /// the OS accepted, or a line queued for a TCP viewer that is connected. (UDP has no
+    /// receipts, so this is "left this host", not "arrived".)
+    pub fn delivered(&self) -> bool {
+        self.delivered
+    }
+
+    /// Total TCP connections made so far, over every TCP target. It goes up each time a
+    /// viewer connects or reconnects, which may have missed everything sent before.
+    pub fn tcp_connects(&self) -> u64 {
+        self.tcp.iter().map(TcpWriter::connects).sum()
     }
 
     /// The socket for `dest`'s address family; the IPv6 one is bound on first use.

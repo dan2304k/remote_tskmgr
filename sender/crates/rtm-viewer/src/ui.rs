@@ -121,10 +121,7 @@ impl Dashboard {
                 if ui.button("Settings").clicked() {
                     action = Action::OpenSettings;
                 }
-                if snap
-                    .hosts
-                    .iter()
-                    .any(|h| h.derived.iter().any(|(k, _)| k == views::GPU_ALL))
+                if snap.hosts.iter().any(|h| h.has_several_gpus())
                     && ui
                         .checkbox(&mut self.views.combine_gpus, "Combine GPUs")
                         .on_hover_text("Show a host's GPUs as one row (average utilization)")

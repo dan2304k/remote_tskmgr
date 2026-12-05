@@ -4,7 +4,7 @@ use crate::resolve::{order_addrs, Resolver};
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender as ChanTx, TrySendError};
 use std::io::{ErrorKind, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -56,6 +56,8 @@ pub struct TcpWriter {
     /// Clone of the receiving end, used only to drop the oldest entry when the queue is full.
     drain: Receiver<Line>,
     connected: Arc<AtomicBool>,
+    /// Successful connections so far (each one a viewer that may have missed earlier lines).
+    connects: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     done: Receiver<()>,
     handle: Option<JoinHandle<()>>,
@@ -66,6 +68,7 @@ impl TcpWriter {
         let (tx, rx) = bounded::<Line>(QUEUE_CAP);
         let (done_tx, done) = bounded::<()>(0);
         let connected = Arc::new(AtomicBool::new(false));
+        let connects = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let peer = Arc::new(Mutex::new(None));
         let label = dest.label();
@@ -75,6 +78,7 @@ impl TcpWriter {
             peer: peer.clone(),
             rx: rx.clone(),
             connected: connected.clone(),
+            connects: connects.clone(),
             stop: stop.clone(),
             _done: done_tx,
         };
@@ -87,6 +91,7 @@ impl TcpWriter {
             tx: Some(tx),
             drain: rx,
             connected,
+            connects,
             stop,
             done,
             handle: Some(handle),
@@ -108,6 +113,11 @@ impl TcpWriter {
 
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)
+    }
+
+    /// How many times this writer has connected (0 until the first connection).
+    pub fn connects(&self) -> u64 {
+        self.connects.load(Ordering::Relaxed)
     }
 
     /// Queue a line; never blocks. Drops the oldest queued line when full.
@@ -159,6 +169,7 @@ struct Worker {
     peer: Arc<Mutex<Option<SocketAddr>>>,
     rx: Receiver<Line>,
     connected: Arc<AtomicBool>,
+    connects: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     _done: ChanTx<()>,
 }
@@ -179,6 +190,7 @@ impl Worker {
                         Ok(s) => {
                             tracing::info!(target = %self.label, "tcp connected");
                             self.connected.store(true, Ordering::Relaxed);
+                            self.connects.fetch_add(1, Ordering::Relaxed);
                             failures = 0;
                             backoff = BACKOFF_MIN;
                             stream = Some(s);

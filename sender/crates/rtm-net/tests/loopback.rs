@@ -47,6 +47,7 @@ fn udp_unicast_roundtrip() {
     let mut s = Sender::new(vec![Target::UdpUnicast(addr)]).unwrap();
     let p = packet(7);
     let n = s.send(&p).unwrap();
+    assert!(s.delivered(), "the OS took the datagram");
     let mut buf = [0u8; 2048];
     let (got, _) = rx.recv_from(&mut buf).unwrap();
     assert_eq!(got, n);
@@ -85,7 +86,13 @@ fn tcp_reconnects_after_listener_restart() {
     let (conn, _) = l.accept().unwrap();
     conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let mut r = BufReader::new(conn);
+    wait_until(
+        || s.describe().ends_with("(connected)"),
+        Duration::from_secs(2),
+    );
     s.send(&packet(1)).unwrap();
+    assert!(s.delivered());
+    assert_eq!(s.tcp_connects(), 1);
     assert_eq!(read_line(&mut r).seq, 1);
 
     // Viewer goes away.
@@ -99,10 +106,11 @@ fn tcp_reconnects_after_listener_restart() {
         Duration::from_secs(2),
     );
 
-    // While down, send must not block.
+    // While down, send must not block, and nothing counts as delivered.
     for seq in 3..10 {
         let t = Instant::now();
         assert!(s.send(&packet(seq)).is_ok());
+        assert!(!s.delivered(), "queued for a viewer that is not connected");
         assert!(
             t.elapsed() < Duration::from_millis(50),
             "send blocked {:?}",
@@ -128,6 +136,7 @@ fn tcp_reconnects_after_listener_restart() {
     };
     conn.set_nonblocking(false).unwrap();
     conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    wait_until(|| s.tcp_connects() == 2, Duration::from_secs(2));
     let mut r = BufReader::new(conn);
     s.send(&packet(500)).unwrap();
     // A recent pending packet may be flushed on connect first (on Windows the hang-up is

@@ -136,6 +136,13 @@ pub fn check_name(row: &str) -> Result<Option<String>, String> {
     }
 }
 
+/// A `disk_include` row: a disk, partition, mapper name or mount point. Mount points may
+/// hold spaces (`/mnt/My Data`), so only surrounding whitespace is dropped.
+pub fn check_disk(row: &str) -> Result<Option<String>, String> {
+    let t = row.trim();
+    Ok((!t.is_empty()).then(|| t.to_string()))
+}
+
 fn rows<T>(
     key: &str,
     list: &[String],
@@ -356,7 +363,7 @@ impl Form {
             a => a.to_string(),
         };
         c.metrics.gpu_extra = self.gpu_extra.as_str().to_string();
-        c.metrics.disk_include = rows("disks", &self.disk_include, check_name, &mut errs);
+        c.metrics.disk_include = rows("disks", &self.disk_include, check_disk, &mut errs);
         c.gui.start_minimized = self.start_minimized;
         c.gui.show_splash = self.show_splash;
         c.gui.autostart = self.autostart;
@@ -779,7 +786,7 @@ fn form_ui(ui: &mut egui::Ui, f: &mut Form, show_secret: &mut bool, adapters: &[
         "Disks to include (empty = all physical disks)",
         "nvme0n1 or /",
         &mut f.disk_include,
-        no_hint(check_name),
+        no_hint(check_disk),
     );
 
     ui.separator();
@@ -1054,7 +1061,9 @@ mod tests {
         f.udp_unicast.push("192.168.1.300".into());
         f.tcp_unicast.push("host:port".into());
         f.udp_port = "0".into();
-        f.disk_include.push("two words".into());
+        f.skip_prefixes.push("two words".into());
+        // A mount point with a space is a valid disk row.
+        f.disk_include.push(" /mnt/My Data ".into());
         let errs = f.to_config().unwrap_err();
         assert_eq!(errs.len(), 4, "{errs:?}");
         assert!(errs.iter().any(|e| e.contains("not a valid IP")));
@@ -1096,6 +1105,11 @@ mod tests {
         assert_eq!(check_name(" eth0 "), Ok(Some("eth0".into())));
         assert_eq!(check_name(""), Ok(None));
         assert!(check_name("a b").is_err());
+        assert_eq!(
+            check_disk(" /mnt/My Data "),
+            Ok(Some("/mnt/My Data".into()))
+        );
+        assert_eq!(check_disk("  "), Ok(None));
     }
 
     #[test]

@@ -502,4 +502,45 @@ void main() {
     expect(dial().secondary, 60);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('switching view snaps to the new value with smoothing on', (
+    tester,
+  ) async {
+    setScreen(tester, 360, 780);
+    final h = UiHarness();
+    h.config
+      ..smoothAnimation = true
+      ..ensureSlots(['disk']);
+    h.registry.ingest(
+      Packet(
+        v: 1,
+        id: 'a',
+        host: 'workstation',
+        os: 'linux',
+        ts: DateTime.now().millisecondsSinceEpoch,
+        seq: 1,
+        intervalMs: 1000,
+        metrics: const {
+          'disk': Metric(
+            v: 300,
+            unit: 'MB/s',
+            label: 'DISK',
+            detail: {'read_mbps': 200, 'write_mbps': 100, 'active_pct': 10},
+          ),
+        },
+      ),
+    );
+    await tester.pumpWidget(h.app());
+    await tester.pump(const Duration(seconds: 1));
+    final disk = find.byKey(const ValueKey('tile-a-disk'));
+    GaugeArc dial() => tester.widget<GaugeArc>(
+      find.descendant(of: disk, matching: find.byType(GaugeArc)),
+    );
+    expect(dial().value, 300);
+    await tester.tap(disk);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(dial().unit, '%');
+    expect(dial().value, 10, reason: 'no glide from 300 under the new unit');
+    expect(tester.takeException(), isNull);
+  });
 }

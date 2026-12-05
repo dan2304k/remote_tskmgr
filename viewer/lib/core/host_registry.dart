@@ -160,10 +160,13 @@ class HostState {
 
   /// The history key the current [views] show for metric [key]: [key], or a derived
   /// series when the latest packet produced it.
-  String seriesKey(String key) {
+  String seriesKey(String key) => _seriesUnder(views, key);
+
+  /// [seriesKey] under views [v]: the combined GPU series only while [_combining].
+  String _seriesUnder(MetricViews v, String key) {
     final derived = identical(_mergedFor, latest) ? _derived : const {};
     final combining = _combining;
-    return views.seriesFor(
+    return v.seriesFor(
       key,
       (s) =>
           derived.containsKey(s) && (combining || !s.startsWith(kGpuAllSeries)),
@@ -182,8 +185,7 @@ class HostState {
   /// for it (no VRAM figures).
   Metric? secondary(String key) {
     if (!isGpuKey(key) || !identical(_mergedFor, latest)) return null;
-    final other = views.copyWith(gpu: views.gpu.next);
-    final s = other.seriesFor(key, _derived.containsKey);
+    final s = _seriesUnder(views.copyWith(gpu: views.gpu.next), key);
     if (s == seriesKey(key)) return null;
     final m = _derived[s] ?? _merged[s];
     final v = m?.v;

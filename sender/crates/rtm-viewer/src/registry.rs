@@ -107,11 +107,15 @@ impl Host {
     /// GPUs within [`views::STATIC_DETAIL_TTL`] (a GPU missing from a few packets does not
     /// switch the row back and forth).
     fn combining(&self, views: &Views) -> bool {
-        views.combine_gpus
-            && self.multi_gpu_at.is_some_and(|at| {
-                self.last_seen.saturating_duration_since(at) <= views::STATIC_DETAIL_TTL
-            })
-            && self.derived.iter().any(|(k, _)| k == views::GPU_ALL)
+        views.combine_gpus && self.has_several_gpus()
+    }
+
+    /// Whether the host reported two or more GPUs within [`views::STATIC_DETAIL_TTL`] (so
+    /// Combine GPUs means something for it).
+    pub fn has_several_gpus(&self) -> bool {
+        self.multi_gpu_at.is_some_and(|at| {
+            self.last_seen.saturating_duration_since(at) <= views::STATIC_DETAIL_TTL
+        }) && self.derived.iter().any(|(k, _)| k == views::GPU_ALL)
     }
 
     /// The history key `views` show for metric `key`.
@@ -413,6 +417,7 @@ mod tests {
         let t1 = t + Duration::from_secs(1);
         assert!(r.ingest(&pkt("a", 2, 11_000, &[("gpu", Some(70.0))]), "x", false, t1));
         let h = r.get("a").unwrap();
+        assert!(h.has_several_gpus());
         assert_eq!(h.series_key("gpu", &v), "gpu#all");
         let hist: Vec<Option<f64>> = h.history["gpu#all"].iter().copied().collect();
         assert_eq!(hist, [Some(40.0), Some(70.0)]);
@@ -420,6 +425,10 @@ mod tests {
         let t2 = t1 + crate::views::STATIC_DETAIL_TTL + Duration::from_secs(1);
         assert!(r.ingest(&pkt("a", 3, 12_000, &[("gpu", Some(70.0))]), "x", false, t2));
         assert_eq!(r.get("a").unwrap().series_key("gpu", &v), "gpu");
+        assert!(
+            !r.get("a").unwrap().has_several_gpus(),
+            "no Combine GPUs checkbox"
+        );
     }
 
     #[test]
