@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart' show ThemeMode;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rtm_viewer/config/display_config.dart';
+import 'package:rtm_viewer/core/metric_views.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 Future<Map<String, dynamic>> stored() async {
@@ -38,6 +39,28 @@ void main() {
     expect(c.sharedSecret, '');
     expect(c.showDetails, isTrue, reason: 'sparklines default on');
     expect(c.density, GridDensity.comfortable);
+  });
+
+  test('metric views persist across loads; junk keeps defaults', () async {
+    final c = await DisplayConfig.load();
+    c
+      ..diskView = DiskView.active
+      ..netView = NetView.megabits
+      ..combineGpus = true;
+    await settle();
+    final back = await DisplayConfig.load();
+    expect(back.diskView, DiskView.active);
+    expect(back.netView, NetView.megabits);
+    expect(back.combineGpus, isTrue);
+    SharedPreferences.setMockInitialValues({
+      kDisplayConfigPrefsKey: jsonEncode({
+        'diskView': 'bogus',
+        'netView': 3,
+        'combineGpus': 'yes',
+      }),
+    });
+    final junk = await DisplayConfig.load();
+    expect(junk.views, const MetricViews());
   });
 
   test('ensureSlot appends once, always as a gauge', () async {

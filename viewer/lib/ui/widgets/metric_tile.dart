@@ -1,8 +1,11 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:provider/provider.dart';
 
 import '../../config/display_config.dart';
 import '../../core/host_registry.dart';
+import '../../core/metric_views.dart';
 import '../../core/packet.dart';
 import '../format.dart';
 import '../theme.dart';
@@ -13,6 +16,32 @@ import 'line_graph.dart';
 import 'number_tile.dart';
 import 'sparkline.dart';
 import 'value_follower.dart';
+
+/// Makes a disk, network or GPU tile tappable: a tap switches that metric to its next
+/// view (disk: MB/s -> active %; network: MB/s -> Mbps -> utilization %; GPU: load % ->
+/// memory %) on every host. Other metrics are returned as they are, so their taps still
+/// reach the card.
+class ViewCycleTap extends StatelessWidget {
+  const ViewCycleTap({super.key, required this.metricKey, required this.child});
+
+  final String metricKey;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!hasAlternateViews(metricKey)) return child;
+    return GestureDetector(
+      key: ValueKey('cycle-$metricKey'),
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        if (context.read<DisplayConfig>().cycleView(metricKey)) {
+          HapticFeedback.selectionClick();
+        }
+      },
+      child: child,
+    );
+  }
+}
 
 /// Renders one [MetricSlot] of one host in the slot's [TileStyle]. A slot the host does
 /// not report becomes a dimmed placeholder of the same footprint so cards line up.
@@ -52,20 +81,25 @@ class MetricTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final m = host.latest.metrics[slot.key];
+    final m = host.metrics[slot.key];
     final st = style ?? slot.style;
     if (m == null) return _placeholder(context, st);
-    final ring = host.history[slot.key];
+    final ring = host.ring(slot.key);
     final max = resolveMax(m, ring);
     final target = displayValue(host, slot.key, m.v, smoothingWindowMs);
     final peak = peakFor(host, slot.key, peakHoldSeconds);
+    final secondary = host.secondary(slot.key)?.v;
 
     final Widget body = ValueFollower(
+      // A new view (tap) starts from its own value instead of gliding from the old
+      // one under the new unit.
+      key: ValueKey(host.seriesKey(slot.key)),
       target: target,
       tau: followerTau(host.interval),
       range: max - m.min,
       enabled: smoothAnimation,
-      builder: (context, v) => _body(context, st, m, v, max, peak, ring),
+      builder: (context, v) =>
+          _body(context, st, m, v, max, peak, ring, secondary),
     );
     return _withSparkline(context, body, st, m, ring, peak);
   }
@@ -79,6 +113,7 @@ class MetricTile extends StatelessWidget {
     double max,
     double? peak,
     RingBuffer? ring,
+    double? secondary,
   ) {
     final color = RtmColors.of(context).forValue(v, min: m.min, max: m.max);
     return switch (st) {
@@ -91,6 +126,7 @@ class MetricTile extends StatelessWidget {
         color: color,
         size: gaugeSize,
         peak: peak,
+        secondary: secondary,
       ),
       TileStyle.bar => BarTile(
         value: v,
@@ -100,6 +136,7 @@ class MetricTile extends StatelessWidget {
         max: max,
         color: color,
         peak: peak,
+        secondary: secondary,
       ),
       TileStyle.barTile => BarGaugeTile(
         value: v,
@@ -110,6 +147,7 @@ class MetricTile extends StatelessWidget {
         color: color,
         size: gaugeSize,
         peak: peak,
+        secondary: secondary,
       ),
       TileStyle.number => NumberTile(
         value: v,
@@ -289,7 +327,7 @@ class MetricBarRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final m = host.latest.metrics[slot.key];
+    final m = host.metrics[slot.key];
     if (m == null) {
       return Opacity(
         key: ValueKey('missing-${slot.key}'),
@@ -304,9 +342,13 @@ class MetricBarRow extends StatelessWidget {
       );
     }
     final c = RtmColors.of(context);
-    final max = resolveMax(m, host.history[slot.key]);
+    final max = resolveMax(m, host.ring(slot.key));
     final peak = peakFor(host, slot.key, peakHoldSeconds);
+    final secondary = host.secondary(slot.key)?.v;
     return ValueFollower(
+      // A new view (tap) starts from its own value instead of gliding from the old
+      // one under the new unit.
+      key: ValueKey(host.seriesKey(slot.key)),
       target: displayValue(host, slot.key, m.v, smoothingWindowMs),
       tau: followerTau(host.interval),
       range: max - m.min,
@@ -320,6 +362,7 @@ class MetricBarRow extends StatelessWidget {
         peak: peak,
         color: c.forValue(v, min: m.min, max: m.max),
         compact: compact,
+        secondary: secondary,
       ),
     );
   }
@@ -356,7 +399,7 @@ class MetricLineGraph extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final m = host.latest.metrics[slot.key];
+    final m = host.metrics[slot.key];
     if (m == null) {
       return Opacity(
         key: ValueKey('missing-${slot.key}'),
@@ -371,13 +414,16 @@ class MetricLineGraph extends StatelessWidget {
       );
     }
     final c = RtmColors.of(context);
-    final ring = host.history[slot.key];
+    final ring = host.ring(slot.key);
     final values = ring?.values.toList(growable: false) ?? const <double?>[];
     final peak = peakFor(host, slot.key, peakHoldSeconds);
     final target = displayValue(host, slot.key, m.v, smoothingWindowMs);
     final range = resolveMax(m, ring) - m.min;
     // Value text glides; the plot scrolls by the time since the last packet.
     return ValueFollower(
+      // A new view (tap) starts from its own value instead of gliding from the old
+      // one under the new unit.
+      key: ValueKey(host.seriesKey(slot.key)),
       target: target,
       tau: followerTau(host.interval),
       range: range,

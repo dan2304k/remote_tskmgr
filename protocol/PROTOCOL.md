@@ -13,11 +13,14 @@ file in `examples/`. Change this file first, then the code.
 | TCP unicast | off | one JSON object per line, `\n` terminated, UTF-8 | sender connects to `ip:port`; viewer listens; sender reconnects with backoff |
 
 * Default port is **48000** for every mode. Configurable on both ends.
-* A sender emits a **full packet every interval**. No deltas, no sessions, no handshake.
-  A viewer may join at any time; a lost datagram costs one sample and nothing else.
+* A sender emits a **packet every interval** with every metric's current value. No deltas,
+  no sessions, no handshake. A viewer may join at any time; a lost datagram costs one
+  sample. The one exception is the static detail keys (names and totals, see "Static detail
+  keys"), which may be repeated only every 30 s: a viewer that joins late or loses the
+  packet carrying them shows them up to 30 s later.
 * Keep packets under 1200 bytes. Senders warn above 1400 bytes (UDP fragmentation risk).
-  The reference sender then leaves out nested `detail` values (objects and lists), largest
-  first, and only after those whole `detail` objects, until the packet fits.
+  To fit, the reference sender leaves out nested `detail` values (objects and lists),
+  largest first, and only after those whole `detail` objects, until the packet fits.
 * A viewer must tolerate unknown fields anywhere and unknown metric keys.
 
 ### Viewer limits
@@ -77,7 +80,7 @@ Control characters and Unicode bidi overrides are stripped from displayed string
   "label": "CPU",
   "min": 0,
   "max": 100,
-  "detail": { "cores": [12.0, 44.1], "freq_mhz": 3800, "temp_c": 61 }
+  "detail": { "freq_mhz": 3800, "temp_c": 61 }
 }
 ```
 
@@ -102,17 +105,47 @@ different OSes line up on the viewer. Everything else is still allowed.
 
 | key | label | unit | v | detail keys (optional) |
 |---|---|---|---|---|
-| `cpu` | `CPU` | `%` | total utilisation 0–100 | `cores: [number]` (per logical core, at most 16), or instead for more cores `cores_n` (count), `cores_max`, `cores_min`, `cores_top: [[index, pct], ...]` (busiest few, busiest first); `freq_mhz`, `temp_c`, `load1` |
-| `gpu` | `GPU` | `%` | utilisation 0–100, null if unknown | `name`, `vram_used_mb`, `vram_total_mb`, `temp_c`, `freq_mhz`, `backend`, `approx: true` when the value is a proxy |
+| `cpu` | `CPU` | `%` | total utilization 0–100 | `freq_mhz`, `temp_c`, `load1`. *Deprecated, no longer sent by the reference sender:* `cores`, `cores_n`, `cores_max`, `cores_min`, `cores_top` |
+| `gpu` | `GPU` | `%` | utilization 0–100, null if unknown | `name`, `vram_used_mb`, `vram_total_mb`, `temp_c`, `freq_mhz`, `state` (`"asleep"`), `approx: true` when the value is a proxy. *Deprecated, no longer sent:* `backend`, `adapter_index`, `adapters`, `engines`, `adapter`, `selected_by`, `nvml_index`, `card` (the reference sender logs them instead) |
 | `gpu2`, `gpu3`, … | `GPU2`, `GPU3`, … | `%` | a further GPU on a multi-GPU host, same as `gpu` | as `gpu`. `gpu` is the host's primary GPU; the others are numbered from 2 with no gaps, and no GPU appears twice |
 | `mem` | `MEM` | `%` | used / total × 100 | `used_mb`, `total_mb`, `swap_used_mb`, `swap_total_mb` |
-| `disk` | `DISK` | `MB/s` | read + write, `max` null | `read_mbps`, `write_mbps`, `disks: {name: {read_mbps, write_mbps}}` |
-| `net` | `NET` | `MB/s` | rx + tx, `max` null | `rx_mbps`, `tx_mbps` |
+| `disk` | `DISK` | `MB/s` | read + write, `max` null | `read_mbps`, `write_mbps`, `active_pct` (active time of the busiest physical disk, 0–100, see below). *Deprecated, no longer sent:* `disks` |
+| `net` | `NET` | `MB/s` | rx + tx, `max` null | `rx_mbps`, `tx_mbps`, `util_pct` (utilization of the busiest link, 0–100, see below) |
 | `temp` | `TEMP` | `°C` | hottest CPU sensor, `max` 100 | `sensors: {name: c}` |
 | `load` | `LOAD` | `` | 1-minute load average, `max` = core count | `load5`, `load15` |
 | `uptime` | `UP` | `s` | seconds since boot, `max` null | |
 
 `MB/s` means megabytes per second (10^6). Percentages are 0–100, not 0–1.
+
+**`disk.detail.active_pct`** is Task Manager's "Active time": the share of the interval in
+which a physical disk had at least one I/O in flight. A host with several disks reports its
+busiest disk (the maximum, not the average), so a saturated disk shows as 100 % however many
+idle disks sit next to it; the throughput `v` is the total over all disks. Absent when the
+sender cannot measure it.
+
+**`net.detail.util_pct`** is Task Manager's network utilization: (received + sent bits per
+second) / link speed × 100, capped at 100, for the busiest physical interface whose link
+speed is known. VPN and other virtual adapters (tun / tap / WireGuard, bridges) are left out
+of it, as their reported speeds are nominal; their traffic still counts in the MB/s. Absent
+when no counted physical interface reports a link speed.
+
+Viewers may offer these as alternative views of `disk` (MB/s or active %) and `net` (MB/s,
+Mbps = MB/s × 8, or utilization %), and may show `gpu`, `gpu2`, … combined as one item. The
+reference viewers use the mean utilization of the GPUs that have a value, and for memory sum
+`vram_used_mb` and `vram_total_mb` over the GPUs that report both (a GPU asleep, or one whose
+driver gives no VRAM figures, is left out of the memory % rather than blanking it).
+
+### Static detail keys
+
+These detail keys hold values that rarely change: `name`, `total_mb`, `swap_total_mb`,
+`vram_total_mb`, `max_freq_mhz`. A sender may leave them out of a packet when it sent the
+same value for the same metric less than 30 s earlier; it must send them again when they
+change and at least every 30 s. A value only counts as sent if it was in a packet that
+reached a destination (a UDP datagram the OS accepted, or a line for a connected TCP
+viewer): one trimmed to fit the size limit, or not sent at all, is offered again next
+interval, and after a TCP viewer (re)connects every value is sent again. A viewer keeps the last value of each per host and metric
+for 90 s and shows it while the key is absent. (Older viewers simply show fewer detail rows
+between repeats.)
 
 ## Auth (optional)
 

@@ -1,4 +1,5 @@
-//! `disk`: read + write throughput in MB/s summed over physical disks.
+//! `disk`: read + write throughput in MB/s summed over physical disks, plus
+//! `detail.active_pct`, the active time of the busiest physical disk (see `disk_active`).
 //!
 //! sysinfo lists mounted filesystems. We drop pseudo / virtual filesystems, dedupe by device
 //! name (bind mounts and btrfs subvolumes show the same device several times; on Windows,
@@ -8,13 +9,13 @@
 //! after a disk is hot-plugged) is 0, never a spike; deltas use `saturating_sub` so a counter
 //! reset can never yield a negative rate.
 
+use crate::disk_active::ActiveTime;
 use crate::util::{detail, mbps, num, round, Hold, Stopwatch, MIN_WINDOW};
 use crate::Collector;
 use rtm_protocol::Metric;
-use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
-use sysinfo::{Disk, DiskRefreshKind, Disks};
+use sysinfo::{DiskRefreshKind, Disks};
 
 /// Filesystems that never correspond to a physical block device.
 const PSEUDO_FS: &[&str] = &[
@@ -39,10 +40,6 @@ const PSEUDO_FS: &[&str] = &[
     "zram",
 ];
 
-/// Most per-disk entries put in `detail.disks` (busiest first, then by name) so a host with
-/// many disks stays under the 1200-byte packet target. The `v` total covers every disk.
-const MAX_DETAIL_DISKS: usize = 4;
-
 pub struct DiskCollector {
     disks: Disks,
     include: Vec<String>,
@@ -53,6 +50,20 @@ pub struct DiskCollector {
     hold: Hold<Metric>,
     /// When the volume list was last enumerated.
     listed: Instant,
+    active: ActiveTime,
+    /// `physical_of` per (name, mount), cleared every `RESOLVE` (sysfs walks are not free).
+    physical: HashMap<(String, String), Vec<String>>,
+    resolved: Instant,
+}
+
+/// How long the physical disks found under a volume are reused.
+const RESOLVE: Duration = Duration::from_secs(30);
+
+/// One tick's counters: key -> (read, written), and the physical disks of the included
+/// volumes (for active time).
+struct Totals {
+    bytes: BTreeMap<String, (u64, u64)>,
+    physical: Vec<String>,
 }
 
 /// Windows: how often the volume list is enumerated again. Enumerating asks the mount
@@ -95,11 +106,73 @@ pub(crate) fn is_pseudo(fs: &str, name: &str) -> bool {
         || name.starts_with("/dev/zram")
 }
 
-pub(crate) fn included(include: &[String], key: &str, name: &str, mount: &str) -> bool {
+/// Whether `disk_include` selects the volume `key` / `name` / `mount`, whose physical disks
+/// are `whole` (Linux: `nvme0n1` selects its partitions too). Empty `include` selects all.
+pub(crate) fn included(
+    include: &[String],
+    key: &str,
+    name: &str,
+    mount: &str,
+    whole: &[String],
+) -> bool {
+    // "/home/" and "/home", "C:\\" and "C:" are the same mount; "/" stays "/".
+    let trim = |s: &str| {
+        let s = s.trim();
+        let t = s.trim_end_matches(['\\', '/']);
+        if t.is_empty() { s } else { t }.to_string()
+    };
+    let mount = trim(mount);
     include.is_empty()
-        || include
-            .iter()
-            .any(|i| i == key || i == name || i == mount || i.trim_start_matches("/dev/") == key)
+        || include.iter().any(|i| {
+            let dev = i.trim().trim_start_matches("/dev/");
+            i == key
+                || i == name
+                || (!mount.is_empty() && same_mount(&trim(i), &mount))
+                || dev == key
+                || dev.strip_prefix("mapper/") == Some(key)
+                || whole.iter().any(|w| w == dev)
+        })
+}
+
+/// Mount points compare case-insensitively on Windows (`c:` is `C:`), exactly elsewhere.
+fn same_mount(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// The physical disks behind volume `name` / `mount`, for `disk_include` and active time:
+/// Linux whole-disk names (see `disk_active::linux::whole_disks_of`); Windows the drive
+/// letter (`C:`), which the PhysicalDisk instance names list.
+fn physical_of(name: &str, mount: &str) -> Vec<String> {
+    if cfg!(windows) {
+        let m = mount.trim().trim_end_matches(['\\', '/']);
+        return if m.is_empty() {
+            Vec::new()
+        } else {
+            vec![m.to_string()]
+        };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use crate::disk_active::linux::{device_of_mount, whole_disks_by_number, whole_disks_of};
+        let root = std::path::Path::new("/");
+        let by_name = whole_disks_of(root, name);
+        if !by_name.is_empty() || mount.trim().is_empty() {
+            return by_name;
+        }
+        // A name sysfs does not know (`/dev/root`): by the mounted file system's device.
+        return device_of_mount(mount)
+            .map(|(major, minor)| whole_disks_by_number(root, major, minor))
+            .unwrap_or_default();
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = name;
+        Vec::new()
+    }
 }
 
 impl DiskCollector {
@@ -115,36 +188,50 @@ impl DiskCollector {
             clock: Stopwatch::new(),
             hold: Hold::new(),
             listed: Instant::now(),
+            active: ActiveTime::new(),
+            physical: HashMap::new(),
+            resolved: Instant::now(),
         };
         // Baseline the counters so the first real sample has something to diff against.
         let totals = me.totals();
-        me.prev = totals.into_iter().collect();
+        me.prev = totals.bytes.into_iter().collect();
         Some(me)
     }
 
-    fn totals(&self) -> BTreeMap<String, (u64, u64)> {
-        let mut out = BTreeMap::new();
+    fn totals(&mut self) -> Totals {
+        if self.resolved.elapsed() >= RESOLVE {
+            self.physical.clear();
+            self.resolved = Instant::now();
+        }
+        let mut bytes = BTreeMap::new();
+        let mut physical = Vec::new();
         for d in self.disks.iter() {
-            if let Some((k, r, w)) = self.disk_totals(d) {
-                out.entry(k).or_insert((r, w));
+            let name = d.name().to_string_lossy().into_owned();
+            let fs = d.file_system().to_string_lossy();
+            let mount = d.mount_point().to_string_lossy().into_owned();
+            if is_pseudo(&fs, &name) {
+                continue;
             }
+            let key = disk_key(&name, &mount);
+            if key.is_empty() {
+                continue;
+            }
+            let whole = self
+                .physical
+                .entry((name.clone(), mount.clone()))
+                .or_insert_with(|| physical_of(&name, &mount));
+            if !included(&self.include, &key, &name, &mount, whole) {
+                continue;
+            }
+            physical.extend(whole.iter().cloned());
+            let u = d.usage();
+            bytes
+                .entry(key)
+                .or_insert((u.total_read_bytes, u.total_written_bytes));
         }
-        out
-    }
-
-    fn disk_totals(&self, d: &Disk) -> Option<(String, u64, u64)> {
-        let name = d.name().to_string_lossy();
-        let fs = d.file_system().to_string_lossy();
-        let mount = d.mount_point().to_string_lossy();
-        if is_pseudo(&fs, &name) {
-            return None;
-        }
-        let key = disk_key(&name, &mount);
-        if key.is_empty() || !included(&self.include, &key, &name, &mount) {
-            return None;
-        }
-        let u = d.usage();
-        Some((key, u.total_read_bytes, u.total_written_bytes))
+        physical.sort();
+        physical.dedup();
+        Totals { bytes, physical }
     }
 }
 
@@ -174,37 +261,25 @@ impl Collector for DiskCollector {
 
         let mut sum_r = 0u64;
         let mut sum_w = 0u64;
-        let mut per: Vec<(String, f64, f64)> = Vec::new();
-        for (k, (r, w)) in &totals {
-            let (dr, dw) = match self.prev.get(k) {
-                Some((pr, pw)) => (r.saturating_sub(*pr), w.saturating_sub(*pw)),
-                None => (0, 0),
-            };
-            sum_r += dr;
-            sum_w += dw;
-            per.push((k.clone(), mbps(dr, secs), mbps(dw, secs)));
+        for (k, (r, w)) in &totals.bytes {
+            if let Some((pr, pw)) = self.prev.get(k) {
+                sum_r += r.saturating_sub(*pr);
+                sum_w += w.saturating_sub(*pw);
+            }
         }
-        self.prev = totals.into_iter().collect();
+        self.prev = totals.bytes.into_iter().collect();
 
         let read = round(mbps(sum_r, secs), 2);
         let write = round(mbps(sum_w, secs), 2);
 
-        // Busiest first for the cap, then back to name order for a stable display.
-        per.sort_by(|a, b| (b.1 + b.2).total_cmp(&(a.1 + a.2)).then(a.0.cmp(&b.0)));
-        per.truncate(MAX_DETAIL_DISKS);
-        per.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut disks = Map::new();
-        for (k, r, w) in per {
-            let mut e = Map::new();
-            e.insert("read_mbps".into(), num(round(r, 2)));
-            e.insert("write_mbps".into(), num(round(w, 2)));
-            disks.insert(k, Value::Object(e));
-        }
-
         let mut d = detail();
         d.insert("read_mbps".into(), num(read));
         d.insert("write_mbps".into(), num(write));
-        d.insert("disks".into(), Value::Object(disks));
+        // Active time follows `disk_include` through the volumes it selected.
+        let only = (!self.include.is_empty()).then_some(totals.physical.as_slice());
+        if let Some(a) = self.active.sample(secs, only) {
+            d.insert("active_pct".into(), num(round(a, 1)));
+        }
         let m = Metric::rate_mbps("DISK", Some(round(read + write, 2))).with_detail(d);
         self.hold.store(now, m.clone());
         Some(m)
@@ -229,11 +304,25 @@ mod tests {
         assert!(is_pseudo("tmpfs", "tmpfs"));
         assert!(is_pseudo("squashfs", "/dev/loop3"));
         assert!(!is_pseudo("ext4", "/dev/sda1"));
+        let none: &[String] = &[];
+        let sda = &["sda".to_string()];
         let inc = vec!["sda1".to_string()];
-        assert!(included(&inc, "sda1", "/dev/sda1", "/x"));
-        assert!(!included(&inc, "sdb1", "/dev/sdb1", "/y"));
-        assert!(included(&[], "sdb1", "/dev/sdb1", "/y"));
+        assert!(included(&inc, "sda1", "/dev/sda1", "/x", sda));
+        assert!(!included(&inc, "sdb1", "/dev/sdb1", "/y", none));
+        assert!(included(&[], "sdb1", "/dev/sdb1", "/y", none));
         let inc = vec!["/dev/sda1".to_string()];
-        assert!(included(&inc, "sda1", "/dev/sda1", "/x"));
+        assert!(included(&inc, "sda1", "/dev/sda1", "/x", sda));
+        // By mount point, with or without a trailing slash; "/" is the root.
+        let inc = vec!["/".to_string(), "/home/".to_string()];
+        assert!(included(&inc, "vg-root", "/dev/mapper/vg-root", "/", none));
+        assert!(included(&inc, "sdb1", "/dev/sdb1", "/home", none));
+        assert!(!included(&inc, "sdc1", "/dev/sdc1", "/srv", none));
+        // A whole disk selects its partitions; mapper names match their key.
+        let inc = vec!["nvme0n1".to_string()];
+        let nvme = &["nvme0n1".to_string()];
+        assert!(included(&inc, "nvme0n1p2", "/dev/nvme0n1p2", "/", nvme));
+        assert!(!included(&inc, "sda1", "/dev/sda1", "/", sda));
+        let inc = vec!["/dev/mapper/vg-root".to_string()];
+        assert!(included(&inc, "vg-root", "/dev/mapper/vg-root", "/", nvme));
     }
 }

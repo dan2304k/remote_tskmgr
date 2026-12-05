@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 
 import '../config/display_config.dart';
 import '../core/host_registry.dart';
+import '../core/metric_views.dart';
 import '../net/net_controller.dart';
 import 'format.dart';
 import 'host_order.dart';
@@ -377,6 +378,61 @@ class _DisplaySection extends StatelessWidget {
             selected: {config.density},
             onSelectionChanged: (s) => config.density = s.first,
           ),
+        ),
+        _LabeledControl(
+          label: 'Disk shows',
+          child: SegmentedButton<DiskView>(
+            key: const ValueKey('disk-view'),
+            showSelectedIcon: false,
+            segments: const [
+              ButtonSegment(value: DiskView.throughput, label: Text('MB/s')),
+              ButtonSegment(value: DiskView.active, label: Text('Active %')),
+            ],
+            selected: {config.diskView},
+            onSelectionChanged: (s) => config.diskView = s.first,
+          ),
+        ),
+        _LabeledControl(
+          label: 'Network shows',
+          child: SegmentedButton<NetView>(
+            key: const ValueKey('net-view'),
+            showSelectedIcon: false,
+            segments: const [
+              ButtonSegment(value: NetView.megabytes, label: Text('MB/s')),
+              ButtonSegment(value: NetView.megabits, label: Text('Mbps')),
+              ButtonSegment(value: NetView.utilization, label: Text('Util %')),
+            ],
+            selected: {config.netView},
+            onSelectionChanged: (s) => config.netView = s.first,
+          ),
+        ),
+        _LabeledControl(
+          label: 'GPU shows',
+          child: SegmentedButton<GpuView>(
+            key: const ValueKey('gpu-view'),
+            showSelectedIcon: false,
+            segments: const [
+              ButtonSegment(value: GpuView.utilization, label: Text('Load %')),
+              ButtonSegment(value: GpuView.memory, label: Text('Memory %')),
+            ],
+            selected: {config.gpuView},
+            onSelectionChanged: (s) => config.gpuView = s.first,
+          ),
+        ),
+        const ListTile(
+          dense: true,
+          subtitle: Text(
+            'Tip: tap a disk, network or GPU dial to switch its view.',
+          ),
+        ),
+        SwitchListTile(
+          key: const ValueKey('combine-gpus'),
+          title: const Text('Combine GPUs'),
+          subtitle: const Text(
+            'Show a host\'s GPUs as one item (average utilization)',
+          ),
+          value: config.combineGpus,
+          onChanged: (v) => config.combineGpus = v,
         ),
         SwitchListTile(
           title: const Text('Show sparklines on cards'),

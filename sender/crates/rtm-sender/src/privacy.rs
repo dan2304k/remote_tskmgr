@@ -1,7 +1,8 @@
 //! `general.privacy`: strip device-identifying names from a tick's metrics before the packet
 //! is built. GPU adapter names become "GPU #N" (N = the detected adapter index), Windows
-//! adapter LUIDs are dropped, disk names become "disk0".., sensor names "sensor0..". Values,
-//! units and per-core arrays are left as they are.
+//! adapter LUIDs are dropped, sensor names become "sensor0..". A custom collector's
+//! `disks` map is renumbered "disk0.." too (the built-in disk collector sends none). Values
+//! and units are left as they are.
 
 use rtm_protocol::serde_json::{Map, Value};
 use rtm_protocol::Metric;
@@ -83,9 +84,7 @@ mod tests {
     }
 
     fn sample() -> Vec<(String, Metric)> {
-        let cores = rtm_collect::cores_detail(&[10.0, 20.0, 30.0]);
-        let mut cpu = obj(json!({"freq_mhz": 4000, "temp_c": 55.0}));
-        cpu.extend(cores);
+        let cpu = obj(json!({"freq_mhz": 4000, "temp_c": 55.0, "cores": [10.0, 20.0, 30.0]}));
         vec![
             (
                 "cpu".into(),

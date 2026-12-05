@@ -23,12 +23,20 @@ List<MetricSlot> visibleSlots(
 }) {
   if (config.slots.isNotEmpty) {
     final t = now ?? DateTime.now();
-    return [
+    final shown = [
       for (final s in config.visibleSlots)
         if (host.isMetricRecent(s.key, t)) s,
     ];
+    final gpuShown = shown.any((s) => s.key == 'gpu');
+    return [
+      for (final s in shown)
+        if (!host.isFolded(s.key, primaryShown: gpuShown)) s,
+    ];
   }
-  return [for (final k in host.latest.metrics.keys) MetricSlot(key: k)];
+  return [
+    for (final k in host.metrics.keys)
+      if (!host.isFolded(k)) MetricSlot(key: k),
+  ];
 }
 
 /// One host on the dashboard. Rebuilds on its own host's [HostState.changes], on
@@ -271,13 +279,16 @@ class _Body extends StatelessWidget {
         if (i > 0) SizedBox(height: compact ? 4 : 8),
         KeyedSubtree(
           key: ValueKey('bar-${host.id}-${s.key}'),
-          child: MetricBarRow(
-            host: host,
-            slot: s,
-            peakHoldSeconds: peakHoldSeconds,
-            smoothingWindowMs: smoothingWindowMs,
-            smoothAnimation: smoothAnimation,
-            compact: compact,
+          child: ViewCycleTap(
+            metricKey: s.key,
+            child: MetricBarRow(
+              host: host,
+              slot: s,
+              peakHoldSeconds: peakHoldSeconds,
+              smoothingWindowMs: smoothingWindowMs,
+              smoothAnimation: smoothAnimation,
+              compact: compact,
+            ),
           ),
         ),
       ],
@@ -317,14 +328,17 @@ class _Body extends StatelessWidget {
                 SizedBox(
                   key: ValueKey('line-${host.id}-${s.key}'),
                   width: tileW,
-                  child: MetricLineGraph(
-                    host: host,
-                    slot: s,
-                    peakHoldSeconds: peakHoldSeconds,
-                    smoothingWindowMs: smoothingWindowMs,
-                    smoothAnimation: smoothAnimation,
-                    height: height,
-                    phase: phase,
+                  child: ViewCycleTap(
+                    metricKey: s.key,
+                    child: MetricLineGraph(
+                      host: host,
+                      slot: s,
+                      peakHoldSeconds: peakHoldSeconds,
+                      smoothingWindowMs: smoothingWindowMs,
+                      smoothAnimation: smoothAnimation,
+                      height: height,
+                      phase: phase,
+                    ),
                   ),
                 ),
             ],
@@ -358,16 +372,19 @@ class _Body extends StatelessWidget {
                 key: ValueKey('tile-${host.id}-${s.key}'),
                 width: tileW,
                 child: Center(
-                  child: MetricTile(
-                    host: host,
-                    slot: s,
-                    gaugeSize: gauge,
-                    showSparkline: showSparklines,
-                    sparklineHeight: compact ? 14 : 20,
-                    style: style,
-                    peakHoldSeconds: peakHoldSeconds,
-                    smoothingWindowMs: smoothingWindowMs,
-                    smoothAnimation: smoothAnimation,
+                  child: ViewCycleTap(
+                    metricKey: s.key,
+                    child: MetricTile(
+                      host: host,
+                      slot: s,
+                      gaugeSize: gauge,
+                      showSparkline: showSparklines,
+                      sparklineHeight: compact ? 14 : 20,
+                      style: style,
+                      peakHoldSeconds: peakHoldSeconds,
+                      smoothingWindowMs: smoothingWindowMs,
+                      smoothAnimation: smoothAnimation,
+                    ),
                   ),
                 ),
               ),

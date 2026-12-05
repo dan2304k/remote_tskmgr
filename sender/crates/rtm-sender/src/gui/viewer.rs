@@ -6,6 +6,7 @@ use super::{icon, Ctl, GuiEvent, Outcome, Window};
 use crossbeam_channel::Receiver;
 use eframe::egui;
 use rtm_viewer::ui::{Action, Dashboard};
+use rtm_viewer::views::{DiskView, GpuView, NetView, Views};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -36,7 +37,7 @@ pub fn show(ctl: &Ctl, events: &Receiver<GuiEvent>) -> anyhow::Result<Outcome> {
         ctl: ctl.clone(),
         events: events.clone(),
         outcome: outcome.clone(),
-        dashboard: Dashboard::default(),
+        dashboard: Dashboard::with_views(views_of(&ctl.cfg.read().viewer)),
         error: None,
     };
     eframe::run_native(
@@ -46,6 +47,16 @@ pub fn show(ctl: &Ctl, events: &Receiver<GuiEvent>) -> anyhow::Result<Outcome> {
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(outcome.get())
+}
+
+/// The saved `[viewer]` views.
+fn views_of(v: &rtm_config::Viewer) -> Views {
+    Views {
+        disk: DiskView::parse(&v.disk_view),
+        net: NetView::parse(&v.net_view),
+        gpu: GpuView::parse(&v.gpu_view),
+        combine_gpus: v.combine_gpus,
+    }
 }
 
 struct ViewerApp {
@@ -88,6 +99,13 @@ impl eframe::App for ViewerApp {
             {
                 Action::None => {}
                 Action::OpenSettings => self.close_with(ui.ctx(), Outcome::Open(Window::Settings)),
+                Action::ViewsChanged => {
+                    self.error = self
+                        .ctl
+                        .save_viewer_views(&self.dashboard.views)
+                        .err()
+                        .map(|e| format!("Could not save the view: {e:#}"));
+                }
                 Action::StartListening => {
                     self.error = self
                         .ctl

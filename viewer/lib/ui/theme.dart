@@ -12,6 +12,7 @@ class RtmColors extends ThemeExtension<RtmColors> {
     required this.hot,
     required this.track,
     required this.muted,
+    required this.secondary,
   });
 
   final Color accent;
@@ -28,6 +29,10 @@ class RtmColors extends ThemeExtension<RtmColors> {
   /// Secondary text (labels, units, ages).
   final Color muted;
 
+  /// Tick for a second value drawn on a gauge or bar (GPU memory on a load dial, or
+  /// load on a memory dial). Apart from the ok / warn / hot ramp of the main value.
+  final Color secondary;
+
   static const dark = RtmColors(
     accent: Color(0xFF2DD4BF),
     live: Color(0xFF2DD4BF),
@@ -38,6 +43,7 @@ class RtmColors extends ThemeExtension<RtmColors> {
     hot: Color(0xFFF2545B),
     track: Color(0xFF242A31),
     muted: Color(0xFF8B949E),
+    secondary: Color(0xFFB794F6),
   );
 
   static const light = RtmColors(
@@ -50,6 +56,7 @@ class RtmColors extends ThemeExtension<RtmColors> {
     hot: Color(0xFFD12F38),
     track: Color(0xFFE1E5EA),
     muted: Color(0xFF5F6670),
+    secondary: Color(0xFF7C3AED),
   );
 
   static RtmColors of(BuildContext context) =>
@@ -76,6 +83,7 @@ class RtmColors extends ThemeExtension<RtmColors> {
     Color? hot,
     Color? track,
     Color? muted,
+    Color? secondary,
   }) => RtmColors(
     accent: accent ?? this.accent,
     live: live ?? this.live,
@@ -86,6 +94,7 @@ class RtmColors extends ThemeExtension<RtmColors> {
     hot: hot ?? this.hot,
     track: track ?? this.track,
     muted: muted ?? this.muted,
+    secondary: secondary ?? this.secondary,
   );
 
   @override
@@ -101,6 +110,7 @@ class RtmColors extends ThemeExtension<RtmColors> {
       hot: Color.lerp(hot, other.hot, t)!,
       track: Color.lerp(track, other.track, t)!,
       muted: Color.lerp(muted, other.muted, t)!,
+      secondary: Color.lerp(secondary, other.secondary, t)!,
     );
   }
 }

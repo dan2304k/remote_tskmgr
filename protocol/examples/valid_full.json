@@ -9,15 +9,15 @@
   "interval_ms": 1000,
   "metrics": {
     "cpu":  { "v": 23.4, "unit": "%", "label": "CPU", "min": 0, "max": 100,
-              "detail": { "cores": [12.0, 44.1, 8.3, 29.0], "freq_mhz": 3800, "temp_c": 61 } },
+              "detail": { "freq_mhz": 3800, "temp_c": 61 } },
     "gpu":  { "v": 61.0, "unit": "%", "label": "GPU", "min": 0, "max": 100,
-              "detail": { "name": "NVIDIA GeForce RTX 3070", "vram_used_mb": 3120, "vram_total_mb": 8192, "temp_c": 70, "backend": "nvml" } },
+              "detail": { "name": "NVIDIA GeForce RTX 3070", "vram_used_mb": 3120, "vram_total_mb": 8192, "temp_c": 70 } },
     "mem":  { "v": 58.9, "unit": "%", "label": "MEM", "min": 0, "max": 100,
               "detail": { "used_mb": 19312, "total_mb": 32768, "swap_used_mb": 0, "swap_total_mb": 2048 } },
     "disk": { "v": 14.2, "unit": "MB/s", "label": "DISK", "min": 0, "max": null,
-              "detail": { "read_mbps": 2.1, "write_mbps": 12.1 } },
+              "detail": { "read_mbps": 2.1, "write_mbps": 12.1, "active_pct": 9.5 } },
     "net":  { "v": 0.84, "unit": "MB/s", "label": "NET", "min": 0, "max": null,
-              "detail": { "rx_mbps": 0.8, "tx_mbps": 0.04 } },
+              "detail": { "rx_mbps": 0.8, "tx_mbps": 0.04, "util_pct": 0.7 } },
     "temp": { "v": 61.0, "unit": "°C", "label": "TEMP", "min": 0, "max": 100 }
   }
 }

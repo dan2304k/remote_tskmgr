@@ -24,10 +24,10 @@
 //! `gpu3`, ... in adapter-list order, each pinned to its adapter (`Ctx::exact`: a backend that
 //! cannot serve exactly that adapter declines, so no GPU is ever reported twice). Extras need
 //! `gpu_backend` `auto` or `pdh`; the vendor backends, when forced, serve their own default
-//! device. `detail.adapters` (every adapter with its load) is sent only when one GPU is
-//! reported: with extras, each GPU's figures are in its own metric and the packet must stay
-//! under 1400 bytes. Extras also leave out `adapter` (the LUID) and `selected_by`. Only the
-//! primary feeds the settings window's "reporting now".
+//! device. The backends' selection diagnostics (`adapters`, `engines`, `adapter`,
+//! `selected_by`, `backend`, ... see [`DIAGNOSTIC_KEYS`]) are not sent: they are logged at
+//! debug level whenever they change (`rtm-sender -v`). Only the primary feeds the settings
+//! window's "reporting now".
 
 use crate::Collector;
 use crate::{GpuBackend, GpuExtra};
@@ -54,6 +54,26 @@ pub(crate) mod sysfs;
 pub const MAX_MISSES: u32 = 5;
 /// How long the last good value is repeated over null reads.
 pub const HOLD: Duration = Duration::from_secs(3);
+/// Detail keys the backends produce for diagnosis (which adapter, why, which backend, every
+/// adapter's and engine's load). Not sent on the wire (PROTOCOL.md: GPU detail keys); logged
+/// at debug level when the selection changes. `adapter_index` stays in the metric for the
+/// sender's privacy mode ("GPU #N") and is removed when the packet is built
+/// ([`PACKET_ONLY_KEYS`]).
+pub const DIAGNOSTIC_KEYS: &[&str] = &[
+    "adapters",
+    "engines",
+    "adapter",
+    "selected_by",
+    "nvml_index",
+    "card",
+    "backend",
+    "nvml_error",
+];
+
+/// GPU detail keys a collector returns for use inside the sender that the packet builder
+/// removes before sending.
+pub const PACKET_ONLY_KEYS: &[&str] = &["adapter_index"];
+
 /// Most GPUs reported besides the primary (`gpu2` ..= `gpu8`): packet size, and the protocol
 /// allows 32 metrics per packet.
 pub const MAX_EXTRA_GPUS: usize = 7;
@@ -120,6 +140,8 @@ pub struct GpuCollector {
     proven: bool,
     /// Last good value and when it was read, repeated over null reads for up to `HOLD`.
     last: Option<(Instant, f64)>,
+    /// The diagnostics last logged by `strip_diagnostics`, so each selection is logged once.
+    logged_selection: Option<Map<String, Value>>,
 }
 
 impl GpuCollector {
@@ -247,6 +269,7 @@ impl GpuCollector {
             misses: 0,
             proven,
             last: None,
+            logged_selection: None,
         })
     }
 
@@ -377,7 +400,30 @@ impl GpuCollector {
                 .map(|i| i as usize);
             adapters::set_current(name.map(|n| (index, n)));
         }
-        Some(Metric::percent(&self.label, v).with_detail(d))
+        Some(Metric::percent(&self.label, v).with_detail(self.strip_diagnostics(d)))
+    }
+
+    /// Takes the selection diagnostics ([`DIAGNOSTIC_KEYS`]) out of `d`: they are logged (at
+    /// debug, when they change) instead of sent, to keep packets small.
+    fn strip_diagnostics(&mut self, mut d: Map<String, Value>) -> Map<String, Value> {
+        let mut diag = Map::new();
+        for k in DIAGNOSTIC_KEYS {
+            if let Some(v) = d.remove(*k) {
+                diag.insert((*k).to_string(), v);
+            }
+        }
+        // `adapters` and `engines` carry live loads; only the selection is worth a log line.
+        let selection: Map<String, Value> = diag
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "adapters" | "engines"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if self.logged_selection.as_ref() != Some(&selection) {
+            let diag = Value::Object(diag);
+            tracing::debug!(metric = %self.key, diagnostics = %diag, "gpu selection");
+            self.logged_selection = Some(selection);
+        }
+        d
     }
 }
 
@@ -518,10 +564,10 @@ mod tests {
             t.set(Some(n));
             n
         });
-        let m = c.sample_at(now).unwrap();
-        let v = serde_json::to_value(&m).unwrap();
-        let backend = v["detail"]["backend"].as_str().unwrap().to_string();
-        (v["v"].as_f64(), backend)
+        // `read`, not `sample_at`: the packet's detail no longer names the backend.
+        let (v, d) = c.read(now);
+        let backend = d["backend"].as_str().unwrap().to_string();
+        (v, backend)
     }
 
     /// First read (the probe) null, then 42: a backend that needs a warm-up tick.
@@ -729,12 +775,19 @@ mod tests {
             .unwrap()
             .numbered(2);
         assert_eq!(c.id(), "gpu2");
+        let (_, d) = c.read(Instant::now());
+        assert_eq!(d["adapter_index"], 1, "found by name");
+        let m = serde_json::to_value(c.sample_at(Instant::now()).unwrap()).unwrap();
+        assert_eq!(m["detail"]["adapter_index"], 1, "kept for privacy mode");
+        for gone in ["adapters", "adapter", "selected_by"] {
+            assert!(d.get(gone).is_none(), "{gone}");
+        }
         let m = serde_json::to_value(c.sample_at(Instant::now()).unwrap()).unwrap();
         assert_eq!(m["label"], "GPU2");
         assert_eq!(m["v"], 5.0);
-        assert_eq!(m["detail"]["adapter_index"], 1, "found by name");
-        for gone in ["adapters", "adapter", "selected_by"] {
-            assert!(m["detail"].get(gone).is_none(), "{gone}");
+        assert_eq!(m["detail"]["name"], "NVIDIA GeForce RTX 5070 Ti");
+        for gone in DIAGNOSTIC_KEYS {
+            assert!(m["detail"].get(*gone).is_none(), "{gone} is not sent");
         }
         let p = GpuCollector::from_candidates(vec![good], true, Ctx::default())
             .unwrap()

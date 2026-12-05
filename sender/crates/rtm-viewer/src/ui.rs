@@ -5,6 +5,7 @@
 use crate::format::{self, Level};
 use crate::listen::ListenStatus;
 use crate::registry::{Host, HostStatus};
+use crate::views::{self, DiskView, GpuView, NetView, Views};
 use crate::SharedHub;
 use egui::{Align, Align2, Color32, FontId, Layout, RichText, Sense, Stroke, Vec2};
 use std::collections::HashSet;
@@ -23,11 +24,17 @@ pub enum Action {
     /// "Listen for other PCs" was clicked while not listening.
     StartListening,
     OpenSettings,
+    /// A disk / network row was clicked or "Combine GPUs" toggled: [`Dashboard::views`]
+    /// changed (the caller may persist it).
+    ViewsChanged,
 }
 
 #[derive(Default)]
 pub struct Dashboard {
     expanded: HashSet<String>,
+    /// Disk / network units and GPU combining. Set it from the saved settings; clicking a
+    /// disk or network row cycles it ([`Action::ViewsChanged`]).
+    pub views: Views,
 }
 
 struct Snapshot {
@@ -68,6 +75,14 @@ fn level_color(ui: &egui::Ui, l: Level) -> Color32 {
 }
 
 impl Dashboard {
+    /// A dashboard showing `views` (from the saved settings).
+    pub fn with_views(views: Views) -> Self {
+        Self {
+            views,
+            ..Self::default()
+        }
+    }
+
     /// Draw everything. `listening` is `None` while the network listener is off.
     pub fn ui(
         &mut self,
@@ -105,6 +120,14 @@ impl Dashboard {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Settings").clicked() {
                     action = Action::OpenSettings;
+                }
+                if snap.hosts.iter().any(|h| h.has_several_gpus())
+                    && ui
+                        .checkbox(&mut self.views.combine_gpus, "Combine GPUs")
+                        .on_hover_text("Show a host's GPUs as one row (average utilization)")
+                        .changed()
+                {
+                    action = Action::ViewsChanged;
                 }
             });
         });
@@ -149,7 +172,9 @@ impl Dashboard {
                 ui.columns(cols, |columns| {
                     for (i, h) in snap.hosts.iter().enumerate() {
                         let col = &mut columns[i % cols];
-                        self.card(col, hub, h, now);
+                        if self.card(col, hub, h, now) {
+                            action = Action::ViewsChanged;
+                        }
                         col.add_space(8.0);
                     }
                 });
@@ -157,9 +182,11 @@ impl Dashboard {
         action
     }
 
-    fn card(&mut self, ui: &mut egui::Ui, hub: &SharedHub, h: &Host, now: Instant) {
+    /// Draws one host card. True when a click changed [`Dashboard::views`].
+    fn card(&mut self, ui: &mut egui::Ui, hub: &SharedHub, h: &Host, now: Instant) -> bool {
         let status = h.status_at(now);
         let expanded = self.expanded.contains(&h.id);
+        let mut views_changed = false;
         egui::Frame::group(ui.style())
             .inner_margin(10.0)
             .corner_radius(8.0)
@@ -216,12 +243,22 @@ impl Dashboard {
                     return; // collapsed to the header
                 }
                 ui.add_space(4.0);
-                let shown = h.shown_metrics();
+                let shown = h.shown_with(&self.views);
                 if shown.is_empty() {
                     ui.weak("No metrics in the packets.");
                 }
                 for (key, m) in &shown {
-                    metric_row(ui, h, key, m.as_ref());
+                    let series = h.series_key(key, &self.views);
+                    let hint = next_view_hint(key, &self.views);
+                    let row = Row {
+                        key,
+                        series: &series,
+                        secondary: h.secondary(key, &self.views),
+                        hint,
+                    };
+                    if metric_row(ui, h, &row, m.as_ref()) && self.views.cycle(key) {
+                        views_changed = true;
+                    }
                 }
                 let has_detail = h
                     .metrics
@@ -241,12 +278,65 @@ impl Dashboard {
                     details(ui, h);
                 }
             });
+        views_changed
     }
 }
 
-fn metric_row(ui: &mut egui::Ui, h: &Host, key: &str, m: Option<&rtm_protocol::Metric>) {
+/// What a click on a disk / network row switches to, for its hover text.
+fn next_view_hint(key: &str, v: &Views) -> &'static str {
+    match key {
+        "disk" => match v.disk.next() {
+            DiskView::Throughput => "Click: show MB/s",
+            DiskView::Active => "Click: show active time %",
+        },
+        "net" => match v.net.next() {
+            NetView::Megabytes => "Click: show MB/s",
+            NetView::Megabits => "Click: show Mbps",
+            NetView::Utilization => "Click: show utilization %",
+        },
+        k if views::is_gpu(k) => match v.gpu.next() {
+            GpuView::Utilization => "Click: show GPU load %",
+            GpuView::Memory => "Click: show GPU memory %",
+        },
+        _ => "",
+    }
+}
+
+/// What one metric row shows besides the metric itself.
+struct Row<'a> {
+    key: &'a str,
+    /// History series of the chosen view.
+    series: &'a str,
+    /// Second value drawn as a tick on the bar (see `Host::secondary`), same scale.
+    secondary: Option<f64>,
+    /// Tooltip text naming the view a click switches to; empty = not clickable.
+    hint: &'a str,
+}
+
+/// Tick colour of a row's second value: apart from the green / amber / red of the bar.
+const SECONDARY_COLOR: Color32 = Color32::from_rgb(170, 130, 245);
+
+/// One metric as a bar with its history (`row.series`: the history key the current view
+/// shows). Returns true when a row with alternate views was clicked.
+fn metric_row(ui: &mut egui::Ui, h: &Host, row: &Row, m: Option<&rtm_protocol::Metric>) -> bool {
+    let Row {
+        key,
+        series,
+        secondary,
+        hint,
+    } = *row;
     let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), Sense::hover());
+    let cyclable = views::has_alternate_views(key) && m.is_some() && !hint.is_empty();
+    let sense = if cyclable {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), sense);
+    if cyclable {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    let clicked = resp.clicked();
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
     let label = m.map_or_else(|| key.to_uppercase(), |m| m.label.clone());
@@ -274,22 +364,36 @@ fn metric_row(ui: &mut egui::Ui, h: &Host, key: &str, m: Option<&rtm_protocol::M
         egui::pos2(rect.right() - VALUE_WIDTH, rect.bottom() - 3.0),
     );
     if bar.width() < 20.0 {
-        return;
+        return clicked;
     }
     if m.is_some_and(|m| m.unit == "s") {
-        return; // a plain number (uptime): no bar, no history
+        return clicked; // a plain number (uptime): no bar, no history
     }
     painter.rect_filled(bar, 3.0, visuals.extreme_bg_color);
-    let Some(m) = m else { return };
-    let hist_max = h.history_max(key);
+    let Some(m) = m else { return clicked };
+    let hist_max = h.history_max(series);
     let color = level_color(ui, format::level(m));
     if let Some(f) = format::fraction(m, hist_max) {
         let mut fill = bar;
         fill.set_width(bar.width() * f);
         painter.rect_filled(fill, 3.0, color.gamma_multiply(0.55));
     }
+    let tick = rtm_protocol::Metric {
+        v: secondary,
+        ..m.clone()
+    };
+    if let (Some(_), Some(f)) = (secondary, format::fraction(&tick, hist_max)) {
+        let x = bar.left() + bar.width() * f;
+        painter.line_segment(
+            [
+                egui::pos2(x, bar.top() - 2.0),
+                egui::pos2(x, bar.bottom() + 2.0),
+            ],
+            Stroke::new(2.5, SECONDARY_COLOR),
+        );
+    }
     // History over the bar, oldest at the left, same scale as the bar.
-    if let Some(hist) = h.history.get(key) {
+    if let Some(hist) = h.history.get(series) {
         let n = crate::registry::HISTORY_LEN as f32;
         let min = m.min.unwrap_or(0.0);
         let max = m.max.or(hist_max).unwrap_or(1.0);
@@ -319,13 +423,24 @@ fn metric_row(ui: &mut egui::Ui, h: &Host, key: &str, m: Option<&rtm_protocol::M
     }
     if let Some(max) = m.max.or(hist_max) {
         resp.on_hover_text(format!(
-            "{key}: {} (scale {} – {}{})",
+            "{key}: {} (scale {} – {}{}){}{}{hint}",
             format::value(m.v, &m.unit),
             format::number(m.min.unwrap_or(0.0)),
             format::number(max),
-            if m.max.is_none() { ", auto" } else { "" }
+            if m.max.is_none() { ", auto" } else { "" },
+            secondary.map_or_else(String::new, |v| format!(
+                "\nViolet tick: {} {}",
+                if m.label.starts_with("VRAM") {
+                    "load"
+                } else {
+                    "memory"
+                },
+                format::value(Some(v), "%")
+            )),
+            if hint.is_empty() { "" } else { "\n" },
         ));
     }
+    clicked
 }
 
 fn details(ui: &mut egui::Ui, h: &Host) {

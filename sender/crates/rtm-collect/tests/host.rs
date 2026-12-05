@@ -90,7 +90,7 @@ fn every_collector_sane_on_host() {
 }
 
 #[test]
-fn gpu_metric_has_backend_when_present() {
+fn gpu_metric_sends_no_diagnostics() {
     let mut c = Collectors::new(&cfg(&["gpu"]));
     if c.is_empty() {
         return; // no backend on this host: metric omitted, which is correct.
@@ -99,7 +99,11 @@ fn gpu_metric_has_backend_when_present() {
     let (k, m) = &s[0];
     assert_eq!(k, "gpu");
     check(k, m);
-    assert!(m.detail.as_ref().unwrap().contains_key("backend"));
+    // The backend and the other selection diagnostics are logged, not sent.
+    let d = m.detail.as_ref().unwrap();
+    for gone in rtm_collect::gpu::DIAGNOSTIC_KEYS {
+        assert!(!d.contains_key(*gone), "{gone} is not sent");
+    }
 }
 
 #[test]
@@ -124,10 +128,11 @@ fn every_gpu_is_reported_once() {
     for (k, m) in s.iter().filter(|(k, _)| k != "mem") {
         check(k, m);
         let d = m.detail.as_ref().unwrap();
-        // The detected list rides on `gpu` only, and only when it is the one GPU reported.
-        if k != "gpu" {
-            assert!(!d.contains_key("adapters"), "{k}: adapters only on gpu");
+        // Selection diagnostics are logged, not sent.
+        for gone in rtm_collect::gpu::DIAGNOSTIC_KEYS {
+            assert!(!d.contains_key(*gone), "{k}: {gone} is not sent");
         }
+        // Still in the collector's output (the sender strips it from the packet).
         if let Some(i) = d.get("adapter_index").and_then(|v| v.as_u64()) {
             assert!(!seen.contains(&i), "{k}: adapter #{i} reported twice");
             seen.push(i);
@@ -164,11 +169,14 @@ fn rates_non_negative_across_samples() {
             for p in parts {
                 assert!(d[*p].as_f64().unwrap() >= 0.0, "{k}.{p}");
             }
-            if k == "disk" {
-                for (name, e) in d["disks"].as_object().unwrap() {
-                    assert!(e["read_mbps"].as_f64().unwrap() >= 0.0, "{name}");
-                    assert!(e["write_mbps"].as_f64().unwrap() >= 0.0, "{name}");
-                }
+            let pct = if k == "disk" {
+                "active_pct"
+            } else {
+                "util_pct"
+            };
+            if let Some(p) = d.get(pct) {
+                let p = p.as_f64().unwrap();
+                assert!((0.0..=100.0).contains(&p), "{k}.{pct}: {p}");
             }
         }
         std::thread::sleep(Duration::from_millis(300));
@@ -192,7 +200,10 @@ fn disk_include_filters() {
     let mut cs = Collectors::new(&c);
     let s = cs.sample_all(Duration::from_secs(1));
     let d = s[0].1.detail.as_ref().unwrap();
-    assert!(d["disks"].as_object().unwrap().is_empty());
+    assert!(
+        d.get("active_pct").is_none(),
+        "no included disk, no active time"
+    );
     assert_eq!(s[0].1.v, Some(0.0));
 }
 

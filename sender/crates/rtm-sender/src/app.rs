@@ -112,6 +112,14 @@ pub fn build_packet(meta: &Meta, seq: u64, ts: u64, mut metrics: Vec<(String, Me
     if meta.privacy {
         crate::privacy::anonymise(&mut metrics);
     }
+    // Needed by `anonymise` only.
+    for (_, m) in metrics.iter_mut() {
+        if let Some(d) = m.detail.as_mut() {
+            for k in rtm_collect::gpu::PACKET_ONLY_KEYS {
+                d.remove(*k);
+            }
+        }
+    }
     let mut p = Packet {
         v: PROTOCOL_VERSION,
         id: meta.id.clone(),
@@ -419,6 +427,10 @@ struct State {
     local: Option<LocalSink>,
     /// When a slow sample was last logged.
     slow_logged: Option<Instant>,
+    /// Static detail values (totals, names) go out only every `SLOW_EVERY` or on change.
+    slow_detail: rtm_collect::SlowDetail,
+    /// `Sender::tcp_connects` as last seen: a change means a TCP viewer (re)connected.
+    tcp_connects: u64,
 }
 
 impl State {
@@ -448,6 +460,8 @@ impl State {
             status: None,
             local: None,
             slow_logged: None,
+            slow_detail: rtm_collect::SlowDetail::new(),
+            tcp_connects: 0,
         })
     }
 
@@ -490,6 +504,7 @@ impl State {
                     self.sender = None; // drop old sockets / TCP threads first
                     self.targets = t;
                     self.sender = make_sender(&self.targets);
+                    self.new_sender();
                     self.last_sender_attempt = Instant::now();
                 }
                 Err(e) => {
@@ -507,14 +522,22 @@ impl State {
         }
         self.meta = Meta::from_config(&new);
         self.cfg = new;
+        // Anything may have changed (names with privacy, the collector set): send it all again.
+        self.slow_detail = rtm_collect::SlowDetail::new();
         ch.interval
+    }
+
+    /// A sender was (re)built: its destinations have seen none of the static detail values.
+    fn new_sender(&mut self) {
+        self.tcp_connects = 0;
+        self.slow_detail = rtm_collect::SlowDetail::new();
     }
 
     fn tick(&mut self) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_sample);
         self.last_sample = now;
-        let metrics = self.collectors.sample_all(dt);
+        let mut metrics = self.collectors.sample_all(dt);
         let spent: Duration = self.collectors.last_walls().map(|(_, w)| w).sum();
         if spent >= SLOW_SAMPLE
             && self
@@ -538,6 +561,7 @@ impl State {
             // not advance and the first packet after resuming follows the last one sent.
             return;
         }
+        let kept = self.slow_detail.strip(now, &mut metrics);
         let packet = build_packet(&self.meta, self.seq, self.ts.next(), metrics);
         self.seq += 1;
         if let Some(local) = &self.local {
@@ -550,6 +574,7 @@ impl State {
         {
             self.last_sender_attempt = Instant::now();
             self.sender = make_sender(&self.targets);
+            self.new_sender();
         }
         let Some(sender) = self.sender.as_mut() else {
             tracing::trace!(seq = packet.seq, "no sender; packet dropped");
@@ -557,6 +582,16 @@ impl State {
         };
         match sender.send(&packet) {
             Ok(bytes) => {
+                let connects = sender.tcp_connects();
+                if connects != self.tcp_connects {
+                    // A TCP viewer (re)connected and missed the names and totals sent
+                    // before: send them all again from the next packet.
+                    self.tcp_connects = connects;
+                    self.slow_detail = rtm_collect::SlowDetail::new();
+                } else if sender.delivered() {
+                    // Only values that left this host, after any trimming, count as sent.
+                    self.slow_detail.record(now, kept, &packet);
+                }
                 if !self.send_ok {
                     tracing::info!("sending recovered");
                     self.send_ok = true;
@@ -710,8 +745,10 @@ mod tests {
     fn huge() -> Vec<(String, Metric)> {
         use rtm_protocol::serde_json::{json, Map, Value};
         let obj = |v: Value| -> Map<String, Value> { v.as_object().unwrap().clone() };
-        let usages: Vec<f64> = (0..128).map(|i| f64::from((i * 37) % 101) + 0.5).collect();
-        let mut cpu: Map<String, Value> = rtm_collect::cores_detail(&usages).into_iter().collect();
+        // A custom collector may still send big lists (the built-in ones no longer do).
+        let usages: Vec<f64> = (0..16).map(|i| f64::from((i * 37) % 101) + 0.5).collect();
+        let mut cpu: Map<String, Value> = Map::new();
+        cpu.insert("cores".into(), json!(usages));
         cpu.insert("freq_mhz".into(), json!(4895));
         cpu.insert("temp_c".into(), json!(88.0));
         cpu.insert("load1".into(), json!(123.45));
@@ -768,7 +805,97 @@ mod tests {
         let len = p.to_json().unwrap().len();
         assert!(len <= PACKET_WARN_BYTES, "{len} bytes");
         assert!(p.verify("secret"), "signed after trimming");
-        assert_eq!(p.metrics["cpu"]["detail"]["cores_n"], 128);
+        assert_eq!(
+            p.metrics["cpu"]["detail"]["freq_mhz"], 4895,
+            "scalars survive"
+        );
+    }
+
+    #[test]
+    fn static_values_trimmed_out_reach_the_viewer_later() {
+        use rtm_protocol::serde_json::json;
+        // Eight GPUs with long names: the first packet is over the limit and loses whole
+        // GPU details. Those GPUs' names must still go out in a later packet.
+        let gpus = || -> Vec<(String, Metric)> {
+            (1..=8)
+                .map(|i| {
+                    let key = if i == 1 {
+                        "gpu".to_string()
+                    } else {
+                        format!("gpu{i}")
+                    };
+                    let d = json!({
+                        "name": format!("NVIDIA GeForce RTX 4090 Laptop GPU number {i} rev A1"),
+                        "vram_used_mb": 12345, "vram_total_mb": 24564,
+                        "temp_c": 77.5, "freq_mhz": 2520, "power_w": 321.5,
+                    });
+                    let m = Metric::percent(&format!("GPU{i}"), Some(50.0))
+                        .with_detail(d.as_object().unwrap().clone());
+                    (key, m)
+                })
+                .collect()
+        };
+        let m = meta(Some("secret"));
+        let mut slow = rtm_collect::SlowDetail::new();
+        let t0 = Instant::now();
+        let mut named = std::collections::BTreeSet::new();
+        let mut first_trimmed = false;
+        for tick in 0..4u32 {
+            let now = t0 + Duration::from_secs(u64::from(tick));
+            let mut metrics = gpus();
+            let kept = slow.strip(now, &mut metrics);
+            let p = build_packet(&m, u64::from(tick), 1000, metrics);
+            assert!(p.to_json().unwrap().len() <= PACKET_WARN_BYTES);
+            for (k, v) in &p.metrics {
+                if v["detail"]["name"].is_string() {
+                    named.insert(k.clone());
+                } else if tick == 0 {
+                    first_trimmed = true;
+                }
+            }
+            slow.record(now, kept, &p);
+        }
+        assert!(
+            first_trimmed,
+            "the test needs a first packet that is trimmed"
+        );
+        assert_eq!(named.len(), 8, "every GPU's name went out: {named:?}");
+    }
+
+    #[test]
+    fn static_values_with_privacy_on() {
+        use rtm_protocol::serde_json::json;
+        // The packet carries "GPU #0", the collector the real name: held back and repeated
+        // like any static value, and never the real name.
+        let gpu = || -> Vec<(String, Metric)> {
+            let d = json!({"name": "NVIDIA GeForce RTX 4090", "adapter_index": 0,
+                           "vram_used_mb": 100, "vram_total_mb": 24564});
+            vec![(
+                "gpu".into(),
+                Metric::percent("GPU", Some(5.0)).with_detail(d.as_object().unwrap().clone()),
+            )]
+        };
+        let mut m = meta(None);
+        m.privacy = true;
+        let mut slow = rtm_collect::SlowDetail::new();
+        let t0 = Instant::now();
+        let mut names = Vec::new();
+        for secs in [0, 1, 2, 31] {
+            let now = t0 + Duration::from_secs(secs);
+            let mut metrics = gpu();
+            let kept = slow.strip(now, &mut metrics);
+            let p = build_packet(&m, secs, 1000, metrics);
+            let d = &p.metrics["gpu"]["detail"];
+            assert!(d.get("adapter_index").is_none());
+            names.push(d.get("name").and_then(|n| n.as_str()).map(str::to_string));
+            slow.record(now, kept, &p);
+        }
+        let gpu0 = Some("GPU #0".to_string());
+        assert_eq!(
+            names,
+            [gpu0.clone(), None, None, gpu0],
+            "sent, held, held, repeated"
+        );
     }
 
     #[test]

@@ -67,7 +67,7 @@ void main() {
     expect(cpu.isPercent, isTrue);
     expect(cpu.min, 0);
     expect(cpu.max, 100);
-    expect(cpu.detail!['cores'], [12.0, 44.1, 8.3, 29.0]);
+    expect(p.metrics['disk']!.detail!['active_pct'], 9.5);
     expect(cpu.detail!['freq_mhz'], 3800);
     final disk = p.metrics['disk']!;
     expect(disk.max, isNull);

@@ -5,7 +5,8 @@ import 'package:flutter/material.dart';
 import '../format.dart';
 import '../theme.dart';
 
-/// Horizontal bar: rounded track, value fill from the left, optional peak tick.
+/// Horizontal bar: rounded track, value fill from the left, optional peak tick and
+/// optional second-value tick ([secondaryFraction], e.g. GPU memory on a GPU load bar).
 /// The bar is [barHeight] tall and vertically centred; the peak tick spans the full
 /// paint height so it stands proud of the bar.
 class HBarPainter extends CustomPainter {
@@ -19,6 +20,8 @@ class HBarPainter extends CustomPainter {
     this.peakColor = const Color(0xFFFFFFFF),
     this.cornerRadius,
     this.tickWidth = 2.5,
+    this.secondaryFraction,
+    this.secondaryColor = const Color(0xFFB794F6),
   });
 
   final double fraction;
@@ -34,6 +37,10 @@ class HBarPainter extends CustomPainter {
   /// Bar corner radius; null = fully rounded (half the bar height).
   final double? cornerRadius;
   final double tickWidth;
+
+  /// 0..1 position of the second-value tick; null = none.
+  final double? secondaryFraction;
+  final Color secondaryColor;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -58,6 +65,21 @@ class HBarPainter extends CustomPainter {
         Paint()..color = color,
       );
       canvas.restore();
+    }
+    final sf = secondaryFraction;
+    if (sf != null && sf.isFinite) {
+      final w = math.min(tickWidth + 1, size.width);
+      final x = (size.width * sf.clamp(0.0, 1.0))
+          .clamp(w / 2, size.width - w / 2)
+          .toDouble();
+      final reach = math.min(3.0, top);
+      canvas.drawLine(
+        Offset(x, top - reach),
+        Offset(x, top + h + reach),
+        Paint()
+          ..strokeWidth = w
+          ..color = secondaryColor,
+      );
     }
     final pf = peakFraction;
     if (pf != null && pf.isFinite) {
@@ -85,7 +107,9 @@ class HBarPainter extends CustomPainter {
       old.peakFraction != peakFraction ||
       old.peakColor != peakColor ||
       old.cornerRadius != cornerRadius ||
-      old.tickWidth != tickWidth;
+      old.tickWidth != tickWidth ||
+      old.secondaryFraction != secondaryFraction ||
+      old.secondaryColor != secondaryColor;
 }
 
 /// Animated [HBarPainter]: the fill tweens to [value], the [peak] tick snaps.
@@ -98,6 +122,7 @@ class HBar extends StatelessWidget {
     this.peak,
     this.color,
     this.barHeight = 8,
+    this.secondary,
   });
 
   final double? value;
@@ -106,6 +131,9 @@ class HBar extends StatelessWidget {
   final double? peak;
   final Color? color;
   final double barHeight;
+
+  /// Second value in the same units as [value], drawn as a tick; null = none.
+  final double? secondary;
 
   static double? _frac(double? v, double min, double max) {
     final span = max - min;
@@ -132,6 +160,8 @@ class HBar extends StatelessWidget {
           showValue: v != null,
           peakFraction: _frac(peak, min, max),
           peakColor: peakColor,
+          secondaryFraction: _frac(secondary, min, max),
+          secondaryColor: c.secondary,
         ),
       ),
     );
@@ -151,6 +181,7 @@ class BarRow extends StatelessWidget {
     this.peak,
     this.color,
     this.compact = false,
+    this.secondary,
   });
 
   final double? value;
@@ -161,6 +192,9 @@ class BarRow extends StatelessWidget {
   final double? peak;
   final Color? color;
   final bool compact;
+
+  /// Second value in the same units as [value], drawn as a tick; null = none.
+  final double? secondary;
 
   @override
   Widget build(BuildContext context) {
@@ -202,6 +236,7 @@ class BarRow extends StatelessWidget {
                   peak: peak,
                   color: color,
                   barHeight: compact ? 8 : 10,
+                  secondary: secondary,
                 ),
               ),
               SizedBox(width: gap),
@@ -258,6 +293,7 @@ class BarGaugeTile extends StatelessWidget {
     this.peak,
     this.color,
     this.size,
+    this.secondary,
   });
 
   final double? value;
@@ -270,6 +306,9 @@ class BarGaugeTile extends StatelessWidget {
 
   /// Side length; null = fit the available width.
   final double? size;
+
+  /// Second value in the same units as [value], drawn as a tick; null = none.
+  final double? secondary;
 
   static double? _frac(double? v, double min, double max) {
     final span = max - min;
@@ -372,6 +411,8 @@ class BarGaugeTile extends StatelessWidget {
                       peakColor: peakColor,
                       cornerRadius: 3,
                       tickWidth: 2,
+                      secondaryFraction: _frac(secondary, min, max),
+                      secondaryColor: c.secondary,
                     ),
                   ),
                 ),

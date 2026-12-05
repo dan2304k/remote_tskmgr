@@ -647,6 +647,25 @@ fn viewer_section_defaults_and_validation() {
     assert!(c.viewer.enabled && !c.viewer.tcp);
     assert_eq!(c.viewer.port, 48001);
     assert_eq!(Config::from_toml(&c.to_toml_string().unwrap()).unwrap(), c);
+    assert_eq!(c.viewer.disk_view, "throughput");
+    assert_eq!(c.viewer.net_view, "mbytes");
+    assert!(!c.viewer.combine_gpus);
+    let t = default_template("x");
+    assert!(t.contains("disk_view = \"throughput\"") && t.contains("combine_gpus = false"));
+    let mut views = c.clone();
+    views.viewer.net_view = "bits".into();
+    assert!(
+        views.validate().is_ok(),
+        "a display setting never stops the sender"
+    );
+    assert_eq!(views.warnings().len(), 1, "unknown net_view");
+    views.viewer.net_view = "utilization".into();
+    views.viewer.disk_view = "active".into();
+    assert!(views.validate().is_ok());
+    assert_eq!(c.viewer.gpu_view, "utilization");
+    views.viewer.gpu_view = "vram".into();
+    assert!(views.validate().is_ok());
+    assert!(views.warnings()[0].contains("gpu_view"), "unknown gpu_view");
     let mut bad = c;
     bad.viewer.port = 0;
     assert!(bad
@@ -655,4 +674,62 @@ fn viewer_section_defaults_and_validation() {
         .to_string()
         .contains("viewer.port"));
     assert!(default_template("x").contains("[viewer]"));
+}
+
+#[test]
+fn viewer_views_saved_in_place_keep_comments() {
+    let path = tmp_path("viewer-in-place.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let template = default_template("abc");
+    std::fs::write(&path, &template).unwrap();
+    let mut c = Config::load(&path).unwrap();
+    c.viewer.disk_view = "active".into();
+    c.viewer.gpu_view = "memory".into();
+    c.viewer.combine_gpus = true;
+    c.save_viewer_views(&path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(Config::load(&path).unwrap(), c);
+    // Every line but the three edited ones is unchanged, comments included.
+    let changed: Vec<(&str, &str)> = template
+        .lines()
+        .zip(text.lines())
+        .filter(|(a, b)| a != b)
+        .collect();
+    assert_eq!(changed.len(), 3, "{changed:#?}");
+    assert_eq!(template.lines().count(), text.lines().count());
+    for (old, new) in &changed {
+        // Same comment, same column.
+        assert_eq!(old.find('#'), new.find('#'), "{old} / {new}");
+    }
+    assert!(text.contains("disk_view = \"active\""));
+}
+
+#[test]
+fn viewer_keys_in_place_edge_cases() {
+    let keys = [
+        ("disk_view", "\"active\"".to_string()),
+        ("combine_gpus", "true".to_string()),
+    ];
+    // A missing key goes after the table's last key; other tables untouched.
+    let t = "# top\n[viewer]\nport = 48000 # p\n\n[gui]\nx = 1\n";
+    let out = set_keys_in_place(t, "viewer", &keys).unwrap();
+    assert_eq!(
+        out,
+        "# top\n[viewer]\nport = 48000 # p\ndisk_view = \"active\"\ncombine_gpus = true\n\n[gui]\nx = 1\n"
+    );
+    // No table: appended.
+    let out = set_keys_in_place("[general]\nid = \"a\"", "viewer", &keys).unwrap();
+    assert_eq!(
+        out,
+        "[general]\nid = \"a\"\n\n[viewer]\ndisk_view = \"active\"\ncombine_gpus = true\n"
+    );
+    // A '#' inside a quoted value is not a comment; CRLF is kept.
+    let t = "[viewer]\r\ndisk_view = \"a#b\" # why\r\ncombine_gpus = false\r\n";
+    let out = set_keys_in_place(t, "viewer", &keys).unwrap();
+    assert_eq!(
+        out,
+        "[viewer]\r\ndisk_view = \"active\" # why\r\ncombine_gpus = true\r\n"
+    );
+    // A table given twice: no in-place edit.
+    assert!(set_keys_in_place("[viewer]\n[viewer]\n", "viewer", &keys).is_none());
 }

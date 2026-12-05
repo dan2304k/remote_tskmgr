@@ -21,22 +21,25 @@ use std::time::Duration;
 
 mod cpu;
 mod disk;
+mod disk_active;
 pub mod gpu;
 #[cfg(not(windows))]
 mod load;
 mod mem;
 mod net;
+mod slow;
 mod temp;
 mod uptime;
 mod util;
 
-pub use cpu::{cores_detail, CpuCollector};
+pub use cpu::CpuCollector;
 pub use disk::DiskCollector;
 pub use gpu::{GpuCollector, MAX_EXTRA_GPUS};
 #[cfg(not(windows))]
 pub use load::LoadCollector;
 pub use mem::MemCollector;
 pub use net::NetCollector;
+pub use slow::{SlowDetail, SLOW_EVERY, STATIC_DETAIL_KEYS};
 pub use temp::TempCollector;
 pub use uptime::UptimeCollector;
 pub use util::{cpu_time, CpuTime, Scope};
@@ -129,7 +132,8 @@ pub struct CollectorConfig {
     /// Other GPUs to report as `gpu2`, `gpu3`, ... (only with `GpuBackend::Auto` or `Pdh`,
     /// the backends that serve exactly the adapter they are given).
     pub gpu_extra: GpuExtra,
-    /// Disk names to include (empty = all physical disks).
+    /// Volumes to include, for throughput and active time alike: whole disks, partitions,
+    /// `/dev/mapper/` names or mount points (empty = all physical disks).
     pub disk_include: Vec<String>,
     /// `net`: interface-name prefixes to leave out (the same list and matching as
     /// `network.skip_interface_prefixes` for broadcasting: case-sensitive, `lo` matches `lo0`
